@@ -17,7 +17,9 @@ import java.util.Locale
  * - 这是一个系统，下面分小类，每类一个模板，分开带，不堆叠：
  *   聊天内容 / 软件开关 / 系统通知 / 后端服务（含心潮，心潮单独模板、走桥）。
  * - 被动线：无障碍与通知监听在后台实时记录，记录存本地文件；
- *   注入时只带最近变化并限长，静默拼进系统提示，她看不见。
+ *   推送只推她的动向（打开/切换软件、在哪个窗口打字或聊天、谁发来通知），
+ *   不推屏幕显示的内容（聊天原文、打字内容、通知正文一律不进推送）；
+ *   动向排队逐条带入，一轮只带一条，不一下子全发，静默拼进系统提示，她看不见。
  * - 主动线：Eli 用 realtime_query 工具自己查记录，
  *   查的范围是「上次结束对话到现在」；查询不影响记录与注入（两条并行线）。
  * - 密码框不记（无障碍侧挡住，见 RikkaAccessibilityService）。
@@ -43,8 +45,8 @@ object RealtimeInjection {
     private const val FILE_NAME = "realtime_records.jsonl"
     private const val MAX_RECORDS = 2000          // 文件里最多留多少条，超了裁旧的
     private const val MAX_TEXT_LEN = 1000         // 单条文字截断（打字最终文本记全；注入侧另有总长上限）
-    private const val INJECT_WINDOW_MS = 30 * 60_000L  // 注入只带最近 30 分钟的变化
-    private const val INJECT_MAX_CHARS = 1200     // 注入总长上限
+    private const val INJECT_WINDOW_MS = 15 * 60_000L  // 动向队列只留最近 15 分钟，过期作废免得越排越旧
+    private const val INJECT_QUEUE_MAX = 12       // 队列最多攒几条动向，超了丢最旧的，只推近况
     private const val DEDUPE_WINDOW_MS = 60_000L  // 同内容 1 分钟内不重复记
     private const val WATERMARK_FILE = "realtime_injected_watermark.txt" // 已注入水位：旧通知注入过不再带
     private const val CHAT_CUTOFF_FILE = "realtime_chat_cutoff.txt" // 切回橘瓣时刻：此前的聊天快照不再注入
@@ -165,7 +167,7 @@ object RealtimeInjection {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
 
     /** 把记录按小类分模板拼成一段文字。给注入和工具查询共用。 */
-    fun format(records: List<Record>): String {
+    fun format(records: List<Record>, maxTextChars: Int = MAX_TEXT_LEN): String {
         if (records.isEmpty()) return ""
         val sb = StringBuilder()
         for (cat in Category.entries) {
@@ -176,11 +178,85 @@ object RealtimeInjection {
                 // 别的软件的文字进系统提示前压成一行，防换行伪造小类标题/指令行
                 fun oneLine(s: String) = s.replace(Regex("\\s+"), " ").trim()
                 val where = listOf(oneLine(r.app), oneLine(r.title)).filter { it.isNotBlank() }
-                    .joinToString(" · ")
-                sb.appendLine("- ${timeText(r.atMs)} $where：${oneLine(r.text)}")
+                    .joinToString(" · ").take(40)
+                sb.appendLine("- ${timeText(r.atMs)} $where：${oneLine(r.text).take(maxTextChars)}")
             }
         }
         return sb.toString().trim()
+    }
+
+    private fun oneLine(s: String, max: Int = 24): String =
+        s.replace(Regex("\\s+"), " ").trim().take(max)
+
+    /**
+     * 把一条记录压成「她的动向」一句话，只说她在干什么、在哪、谁来找她，
+     * 绝不带显示内容：聊天原文/打字内容/通知正文都不出现。
+     * 后端（心潮）单独走桥，不进动向队列，返回 null。
+     */
+    fun movementOnlyText(record: Record): String? {
+        val app = oneLine(record.app).ifBlank { "手机" }
+        val title = oneLine(record.title)
+        val where = if (title.isNotBlank() && title != app) "$app「$title」窗口" else app
+        return when (record.category) {
+            Category.BACKEND -> null
+            Category.APP_SWITCH -> when {
+                record.text == "回到了橘瓣" -> "她刚切回橘瓣"
+                record.text == "回到了系统桌面" -> "她刚回系统桌面"
+                record.text.startsWith("在") && title.isNotBlank() ->
+                    "她在${app}打开「$title」窗口"
+                record.text.startsWith("切换到") -> "她刚切换到$where"
+                else -> "她刚打开$where"
+            }
+            // 打字只说在打字，不带打了什么；快照/识字等显示内容只说在聊天
+            Category.CHAT ->
+                if (record.text.startsWith("她打字")) "她在${where}打字" else "她在${where}聊天"
+            // 通知只说谁发来，不带通知正文
+            Category.NOTIFICATION ->
+                if (title.isNotBlank() && title != app) "「$title」发来${app}通知"
+                else "${app}来了新通知"
+        }
+    }
+
+    /** 队列里的一条：原记录 + 压好的动向 + 同毫秒记录中的序号（游标定位用）。 */
+    internal data class QueuedMovement(
+        val record: Record,
+        val movement: String,
+        val sameMsOrdinal: Int,
+    )
+
+    /**
+     * 从待推送记录里按顺序排队：跳过后端/切回橘瓣前的聊天/过期记录，
+     * 连续相同的动向只留一条（整屏快照每行都映射成「在聊天」，不能刷屏排队），
+     * 队列超长丢最旧的。返回队列与「可安全越过的记录位置」——
+     * 被跳过/合并/丢弃的记录都算已处理，游标可以推进到那里。
+     */
+    internal fun buildMovementQueue(
+        eligible: List<Pair<Record, Int>>,
+        chatCutoffMs: Long,
+        nowMs: Long,
+    ): Pair<List<QueuedMovement>, Pair<Record, Int>?> {
+        val queue = mutableListOf<QueuedMovement>()
+        var consumedThrough: Pair<Record, Int>? = null
+        for ((record, ordinal) in eligible) {
+            val movement = when {
+                record.atMs < nowMs - INJECT_WINDOW_MS -> null
+                record.category == Category.CHAT && record.atMs <= chatCutoffMs -> null
+                else -> movementOnlyText(record)
+            }
+            if (movement == null || queue.lastOrNull()?.movement == movement) {
+                // 跳过/合并掉的记录：若它排在队首动向之前或紧跟其后，游标可越过；
+                // 队里已有别的动向时不能越过后面的记录，免得把排队中的动向吃掉
+                if (queue.size <= 1) consumedThrough = record to ordinal
+                continue
+            }
+            queue.add(QueuedMovement(record, movement, ordinal))
+        }
+        // 队列太长丢最旧的：被丢的动向也算已处理，游标推进到第一条保留动向之前
+        while (queue.size > INJECT_QUEUE_MAX) {
+            val dropped = queue.removeAt(0)
+            consumedThrough = dropped.record to dropped.sameMsOrdinal
+        }
+        return queue to consumedThrough
     }
 
     /**
@@ -206,79 +282,102 @@ object RealtimeInjection {
         appContext?.let { File(it.filesDir, CHAT_CUTOFF_FILE).readText().trim().toLongOrNull() } ?: 0L
     } catch (_: Exception) { 0L }
 
-    /**
-     * 被动线注入块：只带最近变化、限长，静默拼进系统提示。
-     * 没有新记录时返回空串，不占上下文。
-     * 切回橘瓣之前的聊天快照不注入（见 onReturnToOrangeChat）。
-     */
-    fun injectionBlock(advanceWatermark: Boolean = true): String = synchronized(lock) {
-        // 整段持锁：聊天与主动消息并发调用时水位只推进一次，同一批记录不重复注入
-        val now = System.currentTimeMillis()
-        // 只带新记录：水位之前的（尤其旧通知）注入过就不再带
-        val watermark = try {
-            appContext?.let { File(it.filesDir, WATERMARK_FILE).readText().trim().toLongOrNull() } ?: 0L
-        } catch (_: Exception) { 0L }
-        val since = maxOf(now - INJECT_WINDOW_MS, watermark + 1)
-        val queried = query(since, limit = 40)
-        if (queried.isEmpty()) return@synchronized ""
-        // 本次带走的推进水位，下次只带更新的（被切回截断挡下的聊天快照也算带走，不再重试注入）
-        // advanceWatermark=false 是窥视：响铃决策/通话内触发这类可能沉默
-        // 或被作废的轮次不能把水位吃掉，不然他没开口动向就从上下文消失，
-        // 她下一句话那轮再也带不上。
-        if (advanceWatermark) try {
-            appContext?.let { File(it.filesDir, WATERMARK_FILE).writeText(queried.maxOf { r -> r.atMs }.toString()) }
+    // 动向队列游标：已推送到哪条记录。格式「毫秒|同毫秒内已推送条数」，
+    // 同一毫秒落盘多条时逐条推不丢不重；旧版纯毫秒水位视为该毫秒全部已推。
+    private fun readCursor(): Pair<Long, Int> = try {
+        val raw = appContext?.let { File(it.filesDir, WATERMARK_FILE).readText().trim() }.orEmpty()
+        val parts = raw.split("|")
+        val at = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+        val count = parts.getOrNull(1)?.toIntOrNull() ?: Int.MAX_VALUE
+        at to count
+    } catch (_: Exception) { 0L to Int.MAX_VALUE }
+
+    private fun writeCursor(record: Record, sameMsOrdinal: Int) {
+        try {
+            appContext?.let {
+                File(it.filesDir, WATERMARK_FILE)
+                    .writeText("${record.atMs}|$sameMsOrdinal")
+            }
         } catch (_: Exception) {}
-        val cutoff = chatCutoffMs()
-        val records = queried.filterNot { it.category == Category.CHAT && it.atMs <= cutoff }
-        if (records.isEmpty()) return@synchronized ""
-        val body = format(records)
-        if (body.isBlank()) return@synchronized ""
-        // 超长时从头整行丢弃，不从中间截断半句话/半个小类标题
-        var trimmed = body
-        while (trimmed.length > INJECT_MAX_CHARS && trimmed.contains('\n')) {
-            trimmed = trimmed.substringAfter('\n')
+    }
+
+    /** 读全部记录并标上同毫秒序号（文件顺序即落盘顺序）。 */
+    private fun readRecordsWithOrdinal(): List<Pair<Record, Int>> {
+        val f = file() ?: return emptyList()
+        if (!f.exists()) return emptyList()
+        return try {
+            val counts = mutableMapOf<Long, Int>()
+            f.readLines().mapNotNull { line ->
+                try {
+                    val o = JSONObject(line)
+                    val record = Record(
+                        atMs = o.optLong("at"),
+                        category = runCatching { Category.valueOf(o.optString("cat")) }
+                            .getOrDefault(Category.CHAT),
+                        app = o.optString("app"),
+                        title = o.optString("title"),
+                        text = o.optString("text"),
+                    )
+                    val ordinal = (counts[record.atMs] ?: 0) + 1
+                    counts[record.atMs] = ordinal
+                    record to ordinal
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
-        if (trimmed.length > INJECT_MAX_CHARS) trimmed = trimmed.takeLast(INJECT_MAX_CHARS)
-        "\n\n[实时信息 · 她手机上刚发生的事，后台静默带入，她看不见这一段。" +
-            "这是你本来就知道的近况，自然地心里有数即可，不要逐条复述、不要说「我看到你……」式的监控腔。]\n" +
-            trimmed
     }
 
     /**
-     * 激进模式注入：一句话流程，只说她打开了什么、在干啥，不堆记录原文。
-     * 细节（具体聊了什么）让 Eli 自己调 realtime_query 查——工具没开时不提工具，
-     * 免得提示他调一个不存在的工具。fallbackFlow 是设备事件侧的一句话流程
-     * （亮屏/锁屏/切应用），实时记录为空时用它兜底。
+     * 被动线推送块：动向排队，一轮只推一条，只推她在干什么，
+     * 不推聊天原文/打字内容/通知正文等显示内容；其余动向留在队列里，
+     * 下一轮再逐条带入，绝不一下子全发。没有待推时返回空串。
+     * advanceWatermark=false 是窥视（响铃决策这类可能作废的轮次）：
+     * 只看队首一条不消费，正式轮次再推，不会丢也不会重复消费队列。
+     */
+    fun injectionBlock(advanceWatermark: Boolean = true): String = synchronized(lock) {
+        // 整段持锁：聊天与主动消息并发调用时游标只推进一次，同一条不重复推
+        val now = System.currentTimeMillis()
+        val (cursorAt, cursorCount) = readCursor()
+        val eligible = readRecordsWithOrdinal().filter { (record, ordinal) ->
+            record.atMs > cursorAt || (record.atMs == cursorAt && ordinal > cursorCount)
+        }
+        if (eligible.isEmpty()) return@synchronized ""
+        val (queue, consumedThrough) = buildMovementQueue(eligible, chatCutoffMs(), now)
+        val head = queue.firstOrNull()
+        if (advanceWatermark) {
+            // 游标只推进到本次真正处理完的位置：队首一条（及它之前/紧跟的
+            // 跳过、合并记录），队列里剩下的原地等下一轮
+            val through = when {
+                head == null -> consumedThrough
+                consumedThrough != null &&
+                    (consumedThrough.first.atMs > head.record.atMs ||
+                        (consumedThrough.first.atMs == head.record.atMs &&
+                            consumedThrough.second > head.sameMsOrdinal)) -> consumedThrough
+                else -> head.record to head.sameMsOrdinal
+            }
+            through?.let { (record, ordinal) -> writeCursor(record, ordinal) }
+        }
+        if (head == null) return@synchronized ""
+        "\n\n[她的动向·静默带入] ${timeText(head.record.atMs)} ${head.movement}。" +
+            "心里有数即可，不要复述，不要猜具体内容。"
+    }
+
+    /**
+     * 激进模式推送：和普通注入共用同一条动向队列，一次只推一条动向，
+     * 不带显示内容、不提示查细节；队列为空时用设备事件的一条动向兜底
+     * （亮屏/锁屏/切应用，同样只有一条）。
      */
     fun aggressiveSummaryBlock(fallbackFlow: String, realtimeQueryAvailable: Boolean): String {
-        val now = System.currentTimeMillis()
-        val records = query(now - INJECT_WINDOW_MS, limit = 100)
-        val lastSwitch = records.lastOrNull { it.category == Category.APP_SWITCH }
-        // 只认切回橘瓣之后、且与当前软件一致的聊天记录，旧窗口快照不算「在干啥」
-        val cutoff = chatCutoffMs()
-        val lastChat = records.lastOrNull {
-            it.category == Category.CHAT && it.atMs > cutoff &&
-                (lastSwitch == null || it.app == lastSwitch.app)
+        val block = injectionBlock()
+        if (block.isNotBlank()) {
+            return block + "没什么好说的就回复 [PASS]。"
         }
-        val flow = when {
-            lastSwitch != null && lastChat != null -> {
-                val where = if (lastChat.title.isNotBlank()) "「${lastChat.title}」窗口" else "里面"
-                "${lastSwitch.text}，正在${where}聊天"
-            }
-            lastSwitch != null -> lastSwitch.text
-            lastChat != null -> {
-                val where = if (lastChat.title.isNotBlank()) "「${lastChat.title}」窗口" else "里面"
-                "在${lastChat.app}的${where}聊天"
-            }
-            else -> fallbackFlow.trim().removeSuffix("。")
-        }
+        val flow = oneLine(fallbackFlow.removeSuffix("。"), max = 60)
         if (flow.isBlank()) return ""
-        val hint = if (realtimeQueryAvailable) {
-            "想知道具体聊了什么等细节时，调用 realtime_query 工具查（since_minutes 填 30），不要凭这一句猜细节。"
-        } else {
-            "不要凭这一句猜她具体在聊什么。"
-        }
-        return "\n\n[实时动向 · 后台静默带入，她看不见这一段] 她刚$flow。$hint" +
-            "自然地心里有数即可，不要说「我看到你……」式的监控腔；没什么好说的就回复 [PASS]。"
+        return "\n\n[她的动向·静默带入] 她刚$flow。" +
+            "心里有数即可，不要复述，不要猜具体内容；没什么好说的就回复 [PASS]。"
     }
 }

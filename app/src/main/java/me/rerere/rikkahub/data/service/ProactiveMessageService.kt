@@ -41,6 +41,9 @@ import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.canResumeToolExecution
 import me.rerere.ai.ui.handleMessageChunk
 import me.rerere.ai.ui.limitContext
+import me.rerere.ai.ui.isVoiceCallHidden
+import me.rerere.ai.ui.voiceCallSummaryContextText
+import me.rerere.ai.ui.withVoiceCallContextMarker
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.TemplateTransformer
@@ -266,26 +269,6 @@ class ProactiveMessageService : KoinComponent {
             Log.w(TAG, "Failed to get location context", e)
         }
 
-        // App usage
-        try {
-            val appUsageService = AppUsageService(context)
-            val usageResult = appUsageService.getTodayUsageStats()
-            if (usageResult.isSuccess) {
-                val usageStats = usageResult.getOrThrow()
-                if (usageStats.isNotEmpty()) {
-                    sb.appendLine("今日应用使用:")
-                    usageStats.take(5).forEach { stat ->
-                        val minutes = stat.totalTimeInForeground / 60000
-                        if (minutes > 0) {
-                            sb.appendLine("  - ${stat.appName}: ${minutes}分钟")
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to get app usage context", e)
-        }
-
         // Foreground app
         try {
             val appUsageService = AppUsageService(context)
@@ -300,33 +283,8 @@ class ProactiveMessageService : KoinComponent {
             Log.w(TAG, "Failed to get foreground app", e)
         }
 
-        // 今日通知
-        try {
-            val notifications = me.rerere.rikkahub.data.service.RikkaNotificationListenerService.getTodayNotifications().take(10)
-            if (notifications.isNotEmpty()) {
-                sb.appendLine("今日通知（最近${notifications.size}条）:")
-                notifications.forEach { notif ->
-                    sb.appendLine("  - [${notif.appName}] ${notif.title}: ${notif.content.take(50)}")
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to get notifications", e)
-        }
-
-        // 设备信息（电量、充电状态等）
-        try {
-            val batteryIntent = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
-            if (batteryIntent != null) {
-                val level = batteryIntent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
-                val scale = batteryIntent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
-                val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
-                val status = batteryIntent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
-                val isCharging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING || status == android.os.BatteryManager.BATTERY_STATUS_FULL
-                sb.appendLine("设备电量: ${pct}%${if (isCharging) "（充电中）" else ""}")
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to get battery info", e)
-        }
+        // 只推她的动向：通知正文/标题等显示内容不进主动上下文，
+        // 谁发来通知由动向队列逐条推（见 RealtimeInjection）
 
         // 健康状态（Gadgetbridge）- 跳过，AI可通过工具自行查询
 
@@ -571,11 +529,12 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                             it.takeLast(maxOf(assistant.contextMessageSize, 20))
                         } else it
                     } ?: emptyList()
-                )
+                ).filter { it.voiceCallSummaryContextText() == null }
+                    .map { it.withVoiceCallContextMarker() }
 
                 // 构建系统提示词（包含记忆 + 上下文，都放在最后面避免被网关淹没）
-                // 激进模式只带一句话流程（她打开了什么、在干啥），细节提示调 realtime_query 查，
-                // 不再整段塞实时记录；常规主动消息保持原有注入块
+                // 只推她的动向、排队逐条推：激进与常规主动都走同一条动向队列，
+                // 一次一条，不带聊天原文/通知正文等显示内容
                 val realtimeBlock = if (isFromDeviceEvent) {
                     me.rerere.rikkahub.realtime.RealtimeInjection.aggressiveSummaryBlock(
                         fallbackFlow = deviceEventContext.orEmpty(),
@@ -584,7 +543,25 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 } else {
                     me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock()
                 }
-                val systemPrompt = buildSystemPrompt(assistant, settings, idleMinutes, proactiveSetting.jumpIdleThresholdMinutes, isFromDeviceEvent, if (isFromDeviceEvent) null else contextStr) + realtimeBlock
+                // 灰字通话条+挂断事实直达系统层：主动/激进直连 provider，
+                // 不走 GenerationHandler，留在历史中间的 SYSTEM 会被丢掉，
+                // 他就不知道对方已挂断、还以为在通话。
+                val callContextBlock = buildString {
+                    conversation?.currentMessages
+                        ?.mapNotNull { it.voiceCallSummaryContextText() }
+                        ?.takeLast(3)
+                        ?.forEach { appendLine(); appendLine(); append(it) }
+                    append(
+                        me.rerere.rikkahub.voice.ActiveCallContext.postCallPromptFor(
+                            conversationId = conversationId.toString(),
+                            hasRecentVoiceCall = conversation?.currentMessages
+                                ?.takeLast(40)?.any {
+                                    it.isVoiceCallHidden || it.voiceCallSummaryContextText() != null
+                                } == true,
+                        )
+                    )
+                }
+                val systemPrompt = buildSystemPrompt(assistant, settings, idleMinutes, proactiveSetting.jumpIdleThresholdMinutes, isFromDeviceEvent, if (isFromDeviceEvent) null else contextStr) + realtimeBlock + callContextBlock
 
                 // user message 只放简短指令（上下文已在系统提示词中）
                 val userMessage = UIMessage(
@@ -919,7 +896,7 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 appendLine("绝对不要复述上一轮的对话内容，要发新的话题或新的关心。")
                 appendLine("如果你觉得现在没什么好说的，或者没什么有趣的话题，请只回复 [PASS] 即可。")
                 appendLine("[JUMP] 标记不会展示给用户，仅用于触发屏幕跳转。")
-                // 注入完整上下文（定位、前台app、app使用、通知、电量、健康等）
+                // 注入精简上下文（时间、定位、当前前台应用；不带通知等显示内容）
                 if (!deviceEventContext.isNullOrBlank()) {
                     appendLine()
                     appendLine(deviceEventContext)

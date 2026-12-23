@@ -565,7 +565,9 @@ class LocalTools(
         Tool(
             name = "realtime_query",
             description = """
-                查询楠楠手机上「上次结束对话到现在」发生的记录。记录分四类：
+                查询楠楠手机上「上次结束对话到现在」发生的记录。平时推送给你的
+                只有她的动向（排队逐条推，不带显示内容）；只有你确实需要细节时
+                才用这个工具自己查，不要一有动向就查。记录分四类：
                 聊天内容（她在别的软件打了什么、对方回了什么，带软件名和窗口标题即发给谁）、
                 软件开关（她点开/切换了哪些软件，带时间）、
                 系统通知（谁给她发了什么通知）、
@@ -594,8 +596,8 @@ class LocalTools(
                 val minutes = it.jsonObject["since_minutes"]?.jsonPrimitive?.contentOrNull
                     ?.toLongOrNull()?.coerceIn(1, 60 * 24 * 7) ?: 180L
                 val since = System.currentTimeMillis() - minutes * 60_000L
-                val records = me.rerere.rikkahub.realtime.RealtimeInjection.query(since, limit = 100)
-                val body = me.rerere.rikkahub.realtime.RealtimeInjection.format(records)
+                val records = me.rerere.rikkahub.realtime.RealtimeInjection.query(since, limit = 12)
+                val body = me.rerere.rikkahub.realtime.RealtimeInjection.format(records, maxTextChars = 120)
                 listOf(UIMessagePart.Text(
                     if (body.isBlank()) "这段时间没有记录（无障碍/通知监听可能未开启，或她没动手机）。"
                     else body

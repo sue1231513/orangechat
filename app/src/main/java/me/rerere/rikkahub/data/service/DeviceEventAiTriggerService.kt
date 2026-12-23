@@ -253,10 +253,13 @@ class DeviceEventAiTriggerService : Service() {
 
     private suspend fun addEvent(event: DeviceEvent) {
         eventBufferMutex.withLock {
-            eventBuffer.add(event)
-            // 限制缓冲区大小
-            if (eventBuffer.size > 50) {
-                eventBuffer.removeAt(0)
+            // 动向队列：连续相同的动向只排一条，队列精简最多 12 条
+            val last = eventBuffer.lastOrNull()
+            if (last == null || last.type != event.type ||
+                last.packageName != event.packageName
+            ) {
+                eventBuffer.add(event)
+                while (eventBuffer.size > 12) eventBuffer.removeAt(0)
             }
         }
         Log.d(TAG, "Event added: ${event.type} ${event.appName}")
@@ -307,15 +310,18 @@ class DeviceEventAiTriggerService : Service() {
             val minIntervalMs = proactiveSetting.aggressiveMinIntervalSeconds * 1000L
             val now = System.currentTimeMillis()
             if (now - lastAiTriggerTimeMs < minIntervalMs) {
-                Log.d(TAG, "Rate limited, skip (${(now - lastAiTriggerTimeMs) / 1000}s < ${proactiveSetting.aggressiveMinIntervalSeconds}s)")
+                // 限流期间动向留在队列里，间隔到了自动再推下一条，
+                // 不等下一次事件、也不一下子全发
+                val remainingMs = minIntervalMs - (now - lastAiTriggerTimeMs)
+                Log.d(TAG, "Rate limited, queue waits ${remainingMs / 1000}s")
+                scheduleDebounce(remainingMs.coerceAtLeast(1_000L))
                 return
             }
 
-            // 取出缓冲区事件
+            // 一次只取队首一条动向，其余留在队列里逐条推
             val events = eventBufferMutex.withLock {
-                val copy = eventBuffer.toList()
-                eventBuffer.clear()
-                copy
+                if (eventBuffer.isEmpty()) emptyList()
+                else listOf(eventBuffer.removeAt(0))
             }
 
             if (events.isEmpty()) {
@@ -336,30 +342,29 @@ class DeviceEventAiTriggerService : Service() {
             }
             startForegroundService(triggerIntent)
 
+            // 队列里还有动向：间隔到了再推下一条，一条一条来
+            val hasMore = eventBufferMutex.withLock { eventBuffer.isNotEmpty() }
+            if (hasMore) scheduleDebounce(minIntervalMs.coerceAtLeast(1_000L))
+
         } catch (e: Exception) {
             Log.e(TAG, "triggerAiThinking failed", e)
         }
     }
 
     /**
-     * 激进注入简化为一句话流程：她先后打开了什么、现在在哪。
+     * 激进推送只推一条动向：她刚打开了什么/回桌面/亮屏锁屏，
+     * 不列先后打开的一串软件，更不带显示内容。
      * 这里只产出流程短语（不带「她刚」前缀），由 ProactiveMessageTriggerService
-     * 拼进 RealtimeInjection.aggressiveSummaryBlock，细节靠 realtime_query 查，
-     * 不再把事件列表和一堆规则整段塞进上下文。
+     * 拼进 RealtimeInjection.aggressiveSummaryBlock（与动向队列共用，一次一条）。
      */
     private fun buildEventContext(events: List<DeviceEvent>): String {
-        val apps = events.filter { it.type == "app_switch" }.map { it.appName }
-            .filter { it.isNotBlank() }
-            .fold(mutableListOf<String>()) { acc, name ->
-                if (acc.lastOrNull() != name) acc.add(name); acc
-            }
-        val last = events.lastOrNull() ?: return ""
-        return when {
-            last.type == "screen_off" -> "锁屏了"
-            last.type == "home" -> "回到了桌面"
-            apps.size > 1 -> "先后打开了${apps.joinToString("、")}"
-            apps.size == 1 -> "打开了${apps.first()}"
-            last.type == "screen_on" -> "亮屏了"
+        val event = events.firstOrNull() ?: return ""
+        return when (event.type) {
+            "screen_off" -> "锁屏了"
+            "screen_on" -> "亮屏了"
+            "home" -> "回到了桌面"
+            "app_switch" ->
+                if (event.appName.isNotBlank()) "打开了${event.appName.take(24)}" else ""
             else -> ""
         }
     }

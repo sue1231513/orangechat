@@ -15,10 +15,13 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.PathInterpolator
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -32,6 +35,8 @@ import me.rerere.rikkahub.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
 import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * 通话悬浮球：通话接通后挂在屏幕上，显示「通话中 mm:ss」实时走秒。
@@ -75,6 +80,14 @@ class CallFloatingBubbleService : Service() {
     private var startedAtMs = 0L
     private val handler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var snapAnimator: android.animation.ValueAnimator? = null
+    private var layoutUpdateScheduled = false
+    private val layoutFrameCallback = Choreographer.FrameCallback {
+        layoutUpdateScheduled = false
+        val view = bubbleView ?: return@FrameCallback
+        val params = layoutParams ?: return@FrameCallback
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -128,6 +141,10 @@ class CallFloatingBubbleService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        snapAnimator?.cancel()
+        snapAnimator = null
+        Choreographer.getInstance().removeFrameCallback(layoutFrameCallback)
+        layoutUpdateScheduled = false
         handler.removeCallbacks(tickRunnable)
         bubbleView?.let { runCatching { windowManager.removeView(it) } }
         bubbleView = null
@@ -187,8 +204,11 @@ class CallFloatingBubbleService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            // 旋转/换屏后旧位置可能在屏外，先夹回可见范围
             x = prefs.getInt("x", screenWidth() - dp(150))
+                .coerceIn(dp(12), (screenWidth() - dp(152)).coerceAtLeast(dp(12)))
             y = prefs.getInt("y", screenHeight() / 3)
+                .coerceIn(dp(12), (screenHeight() - dp(72)).coerceAtLeast(dp(12)))
         }
 
         setupTouchListener(textView, params)
@@ -216,41 +236,81 @@ class CallFloatingBubbleService : Service() {
         view.text = "● 通话中 $duration"
     }
 
-    /** 拖动 + 点击：位移小视为点击回通话界面，拖动松手贴边并记住位置。 */
+    /**
+     * 拖动 + 点击：位移小视为点击回通话界面。
+     *
+     * 丝滑做法：拖动坐标全程用 Float 累积（不逐事件截断成 Int 丢精度），
+     * updateViewLayout 合并到 Choreographer 下一帧（跟屏幕刷新同步，一帧最多更新一次，
+     * 不被高频触摸事件反复打断）；越界带阻尼回弹感；松手带手指速度惯性滑向近边，
+     * x/y 一起用缓出曲线贴边，而不是线性硬滑。
+     */
     private fun setupTouchListener(view: View, params: WindowManager.LayoutParams) {
-        var initialX = 0
-        var initialY = 0
+        var initialX = 0f
+        var initialY = 0f
         var initialTouchX = 0f
         var initialTouchY = 0f
         var isDragging = false
+        var velocityTracker: VelocityTracker? = null
+
+        fun recycleTracker() {
+            velocityTracker?.recycle()
+            velocityTracker = null
+        }
 
         view.setOnTouchListener { _, event ->
-            when (event.action) {
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    initialX = params.x
-                    initialY = params.y
+                    // 正在贴边动画时按住，立刻停在当前位置接管，不跳
+                    snapAnimator?.cancel()
+                    snapAnimator = null
+                    initialX = params.x.toFloat()
+                    initialY = params.y.toFloat()
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     isDragging = false
+                    recycleTracker()
+                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
+                    view.animate().scaleX(1.04f).scaleY(1.04f).setDuration(120).start()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(event)
                     val dx = event.rawX - initialTouchX
                     val dy = event.rawY - initialTouchY
                     if (abs(dx) > CLICK_THRESHOLD_PX || abs(dy) > CLICK_THRESHOLD_PX) {
                         isDragging = true
                     }
-                    params.x = initialX + dx.toInt()
-                    params.y = initialY + dy.toInt()
-                    runCatching { windowManager.updateViewLayout(view, params) }
+                    if (isDragging) {
+                        val width = view.width.takeIf { it > 0 } ?: dp(140)
+                        val height = view.height.takeIf { it > 0 } ?: dp(48)
+                        params.x = resistOverscroll(
+                            initialX + dx, 0f, (screenWidth() - width).toFloat()
+                        ).roundToInt()
+                        params.y = resistOverscroll(
+                            initialY + dy, 0f, (screenHeight() - height).toFloat()
+                        ).roundToInt()
+                        scheduleLayoutUpdate()
+                    }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!isDragging) {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(160).start()
+                    val tracker = velocityTracker
+                    tracker?.addMovement(event)
+                    tracker?.computeCurrentVelocity(1000)
+                    val velocityX =
+                        if (event.actionMasked == MotionEvent.ACTION_CANCEL) 0f
+                        else tracker?.xVelocity ?: 0f
+                    val velocityY =
+                        if (event.actionMasked == MotionEvent.ACTION_CANCEL) 0f
+                        else tracker?.yVelocity ?: 0f
+                    recycleTracker()
+                    if (!isDragging && event.actionMasked == MotionEvent.ACTION_UP) {
                         openCallPage()
                     } else {
-                        snapToEdge(view, params)
+                        snapToEdge(view, params, velocityX, velocityY)
                     }
+                    isDragging = false
                     true
                 }
                 else -> false
@@ -258,26 +318,80 @@ class CallFloatingBubbleService : Service() {
         }
     }
 
-    private fun snapToEdge(view: View, params: WindowManager.LayoutParams) {
+    /** 越界只跟走一部分，松手贴边时自然弹回，手感不硬。 */
+    private fun resistOverscroll(value: Float, min: Float, max: Float): Float {
+        val upper = max.coerceAtLeast(min)
+        return when {
+            value < min -> min + (value - min) * 0.35f
+            value > upper -> upper + (value - upper) * 0.35f
+            else -> value
+        }
+    }
+
+    /** 一帧最多真正更新一次窗口位置，拖动跟刷新率走，不抖。 */
+    private fun scheduleLayoutUpdate() {
+        if (layoutUpdateScheduled) return
+        layoutUpdateScheduled = true
+        Choreographer.getInstance().postFrameCallback(layoutFrameCallback)
+    }
+
+    private fun snapToEdge(
+        view: View,
+        params: WindowManager.LayoutParams,
+        velocityX: Float = 0f,
+        velocityY: Float = 0f,
+    ) {
+        snapAnimator?.cancel()
         val width = view.width.takeIf { it > 0 } ?: dp(140)
-        val targetX = if (params.x + width / 2 < screenWidth() / 2) {
+        val height = view.height.takeIf { it > 0 } ?: dp(48)
+        // 带上甩动惯性判断贴哪边：往哪边甩就贴哪边，不只看松手位置
+        val projectedCenterX = params.x + width / 2f + velocityX * 0.12f
+        val targetX = if (projectedCenterX < screenWidth() / 2f) {
             dp(12)
         } else {
             screenWidth() - width - dp(12)
         }
-        val animator = android.animation.ValueAnimator.ofInt(params.x, targetX).apply {
-            duration = 200
+        val targetY = (params.y + velocityY * 0.08f).roundToInt()
+            .coerceIn(dp(12), (screenHeight() - height - dp(12)).coerceAtLeast(dp(12)))
+        val startX = params.x
+        val startY = params.y
+        val distance = hypot((targetX - startX).toFloat(), (targetY - startY).toFloat())
+        if (distance < 1f) {
+            params.x = targetX
+            params.y = targetY
+            scheduleLayoutUpdate()
+            savePosition(params)
+            return
+        }
+        var finishedNaturally = false
+        snapAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            // 距离越远滑得越久一点，封顶不拖沓；缓出曲线先快后慢贴边
+            duration = (180 + distance * 0.35f).roundToInt().coerceIn(180, 380).toLong()
+            interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
             addUpdateListener {
-                params.x = it.animatedValue as Int
-                runCatching { windowManager.updateViewLayout(view, params) }
+                val fraction = it.animatedValue as Float
+                params.x = (startX + (targetX - startX) * fraction).roundToInt()
+                params.y = (startY + (targetY - startY) * fraction).roundToInt()
+                scheduleLayoutUpdate()
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    savePosition(params)
+                    // 被新一次按住打断时不存旧目标位置
+                    if (finishedNaturally) savePosition(params)
+                    if (snapAnimator === (animation as? android.animation.ValueAnimator)) {
+                        snapAnimator = null
+                    }
+                }
+
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    finishedNaturally = false
                 }
             })
         }
-        animator.start()
+        // AnimatorListenerAdapter 的 onAnimationEnd 在 cancel 后也会回调，
+        // 用标记区分自然结束：先置 true，cancel 时改回 false。
+        finishedNaturally = true
+        snapAnimator?.start()
     }
 
     private fun savePosition(params: WindowManager.LayoutParams) {

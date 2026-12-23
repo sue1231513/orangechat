@@ -195,13 +195,13 @@ private fun IncomingCallButton(
     iconRotation: Float,
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Surface(onClick = onClick, shape = CircleShape, color = backgroundColor, modifier = Modifier.size(108.dp)) {
+        Surface(onClick = onClick, shape = CircleShape, color = backgroundColor, modifier = Modifier.size(84.dp)) {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                 Icon(
                     PhoneHandsetIcon,
                     label,
                     tint = Color.White,
-                    modifier = Modifier.size(54.dp).rotate(iconRotation)
+                    modifier = Modifier.size(42.dp).rotate(iconRotation)
                 )
             }
         }

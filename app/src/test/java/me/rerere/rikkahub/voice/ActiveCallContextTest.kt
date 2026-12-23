@@ -96,4 +96,97 @@ class ActiveCallContextTest {
         ActiveCallContext.clear("conv-1", "call-1")
         assertEquals("", ActiveCallContext.promptFor("conv-1", nowMs = 60_000L))
     }
+
+    @Test
+    fun connectedPromptExplainsCallMarkers() {
+        ActiveCallContext.answered("conv-1", "call-1", video = false, incoming = false, answeredAtMs = 0L)
+        val prompt = ActiveCallContext.promptFor("conv-1", nowMs = 60_000L)
+        assertTrue(prompt.contains("[通话中·她说的话]"))
+        assertTrue(prompt.contains("[通话中·你说的话]"))
+    }
+
+    @Test
+    fun endedPromptSaysOpponentHungUpWithGreyText() {
+        ActiveCallContext.recordEnded(
+            conversationId = "conv-1",
+            summaryText = "语音通话 03:24",
+            durationSeconds = 204,
+            video = false,
+            incoming = false,
+            endedBy = "user",
+            answered = true,
+        )
+        // 灰字还没进历史时也带：hasRecentVoiceCall=false 照样直达
+        val prompt = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = false)
+        assertTrue(prompt.contains("对方已挂断"))
+        assertTrue(prompt.contains("语音通话 03:24"))
+        assertTrue(prompt.contains("现在不在通话中"))
+        assertEquals("", ActiveCallContext.postCallPromptFor("conv-2", hasRecentVoiceCall = false))
+        // 新通话开始后旧挂断事实不再带
+        ActiveCallContext.ringing("conv-1", "call-2", video = false, incoming = false)
+        assertEquals("", ActiveCallContext.endedPromptFor("conv-1"))
+    }
+
+    @Test
+    fun timeoutPromptSaysLongNoAnswerCancelled() {
+        ActiveCallContext.recordEnded(
+            conversationId = "conv-1",
+            summaryText = "语音通话 对方已取消",
+            incoming = true,
+            endedBy = "timeout",
+            answered = false,
+        )
+        val prompt = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = false)
+        assertTrue(prompt.contains("对方长时间没接已取消"))
+        assertTrue(prompt.contains("语音通话 对方已取消"))
+    }
+
+    @Test
+    fun postCallPromptOnlyWhenCallEndedAndRecentVoiceExists() {
+        // 没打过电话：普通聊天不带
+        assertEquals("", ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = false))
+
+        // 挂断后：明确已结束、打字不要带情绪标签
+        val ended = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = true)
+        assertTrue(ended.contains("现在不在通话中"))
+        assertTrue(ended.contains("已经挂断结束"))
+        assertTrue(ended.contains("打字回复绝对不要带"))
+        assertTrue(ended.contains("[通话中·她说的话]"))
+
+        // 正在通话：不带结束说明（通话状态提示已经在带）
+        ActiveCallContext.answered("conv-1", "call-1", video = false, incoming = false, answeredAtMs = 0L)
+        assertEquals("", ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = true))
+        // 别的窗口没在通话，照常带
+        assertTrue(
+            ActiveCallContext.postCallPromptFor("conv-2", hasRecentVoiceCall = true)
+                .contains("现在不在通话中")
+        )
+    }
+
+    @Test
+    fun assistantRingingHangUpPromptsSayWhoHungUp() {
+        // 他打来、她没接前他自己取消
+        ActiveCallContext.recordEnded(
+            conversationId = "conv-1",
+            summaryText = "语音通话 对方已取消",
+            incoming = true,
+            endedBy = "assistant",
+            answered = false,
+        )
+        var prompt = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = false)
+        assertTrue(prompt.contains("你已取消"))
+        assertTrue(prompt.contains("被你自己挂断取消了"))
+
+        // 她打来、响铃时他挂断拒接
+        ActiveCallContext.recordEnded(
+            conversationId = "conv-1",
+            summaryText = "语音通话 对方已拒绝",
+            incoming = false,
+            endedBy = "assistant",
+            answered = false,
+        )
+        prompt = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = false)
+        assertTrue(prompt.contains("你已挂断拒接"))
+        assertTrue(prompt.contains("被你在响铃时挂断拒接了"))
+    }
 }

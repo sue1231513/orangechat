@@ -835,6 +835,34 @@ sealed class UIMessageAnnotation {
 val UIMessage.isVoiceCallHidden: Boolean
     get() = annotations.any { it is UIMessageAnnotation.VoiceCall }
 
+/**
+ * 进模型上下文时给通话原文加标识：她的话标「通话中·她说的话」，
+ * AI 的话标「通话中·你说的话」，让他分清哪些是通话里说的、
+ * 哪些是打字聊的（情绪标签也只出现在带标识的通话回复里）。
+ * 只改发给模型的那一份，落盘原文、记忆库、通话记录都不动。
+ * 不是通话消息、或没有文本 part 时原样返回。
+ */
+fun UIMessage.withVoiceCallContextMarker(): UIMessage {
+    if (!isVoiceCallHidden) return this
+    val marker = when (role) {
+        MessageRole.USER -> "[通话中·她说的话] "
+        MessageRole.ASSISTANT -> "[通话中·你说的话] "
+        else -> return this
+    }
+    var marked = false
+    val newParts = parts.map { part ->
+        if (!marked && part is UIMessagePart.Text && part.text.isNotBlank()) {
+            marked = true
+            // 已经带过标识就不重复加（同一份历史可能被多条路径处理）
+            if (part.text.startsWith(marker.trim())) part
+            else part.copy(text = marker + part.text)
+        } else {
+            part
+        }
+    }
+    return if (marked) copy(parts = newParts) else this
+}
+
 val UIMessage.voiceCallSummary: UIMessageAnnotation.VoiceCallSummary?
     get() = annotations.filterIsInstance<UIMessageAnnotation.VoiceCallSummary>().firstOrNull()
 
@@ -845,7 +873,21 @@ val UIMessage.voiceCallSummary: UIMessageAnnotation.VoiceCallSummary?
  * 不是通话条返回 null。
  */
 fun UIMessage.voiceCallSummaryContextText(): String? {
-    val summary = voiceCallSummary ?: return null
+    val summary = voiceCallSummary
+    if (summary == null) {
+        // 兜底：旧版本/标注丢失的灰字条只剩 SYSTEM 原文（如「语音通话 03:24」），
+        // 严格按整条文本匹配识别，照样进顶层系统层，不让它留在历史中间被中转丢掉。
+        if (role != MessageRole.SYSTEM) return null
+        val text = toText().trim()
+        val isSummaryText = Regex(
+            "^(语音通话|视频通话)(\\s+(\\d+:\\d{2}(:\\d{2})?|对方已拒绝|对方已取消|已拒绝|已取消|连接已断开))?$"
+        ).matches(text)
+        if (!isSummaryText) return null
+        val at = createdAt.toString().replace('T', ' ').take(16)
+        return "[通话记录 · 后台带入，她看不见这一段] $at，$text。" +
+            "对方已挂断或这通电话已经结束了，现在不在通话中，不要假装还在打电话。" +
+            "这是你们之间一通电话的记录，不是她新说的话；不要复述这条记录本身。"
+    }
     val text = toText().trim().ifBlank {
         (if (summary.video) "视频通话" else "语音通话") +
             if (summary.durationSeconds > 0) " ${summary.durationSeconds}秒" else ""
@@ -862,12 +904,14 @@ fun UIMessage.voiceCallSummaryContextText(): String? {
             else -> "，你没有接"
         }
         "disconnect" -> "，连接断开结束的"
-        "timeout" -> "，超时未接"
+        "timeout" -> "，对方长时间没接已取消"
         else -> ""
     }
     val at = createdAt.toString().replace('T', ' ').take(16)
     return "[通话记录 · 后台带入，她看不见这一段] $at，$text$ended。" +
-        "这是你们之间一通电话的记录，不是她新说的话；你知道这件事即可，不要复述这条记录。"
+        (if (summary.endedBy == "user") "对方已挂断。" else "") +
+        "这通电话已经结束了，现在不在通话中，不要假装还在打电话。" +
+        "这是你们之间一通电话的记录，不是她新说的话；不要复述这条记录本身。"
 }
 
 /**

@@ -14,6 +14,35 @@ fun cleanCallDisplayText(text: String): String {
 }
 
 /**
+ * 非通话文字回复兜底去情绪标签：标签只在通话朗读时用，
+ * 挂断后打字聊天模型会模仿历史通话回复继续带 [softly] 等标签，
+ * 这里按《语音情感标签完整指南》白名单整段去掉（连后面一个空格）。
+ * 只认白名单，不动普通英文方括号和 markdown 链接文字。
+ */
+fun stripEmotionTags(text: String): String =
+    text.replace(EMOTION_TAG_REGEX, "").replace(Regex(" {2,}"), " ")
+
+private val EMOTION_TAG_REGEX = Regex(
+    "\\[(?:" + listOf(
+        // 基础情绪
+        "happy", "happily", "excited", "softly", "whispers", "whisper", "angry",
+        "annoyed", "sad", "sorrowful", "teasing", "playfully", "serious",
+        "curious", "calm", "nervous", "frustrated", "worried", "tired",
+        "resigned tone", "cheerfully", "flatly", "deadpan", "quietly", "upset",
+        // 身体反应
+        "laughs", "laugh", "laughs softly", "light chuckle", "big laugh",
+        "sighs", "sigh", "sigh of relief", "gasps", "gulps", "clears throat",
+        "coughing", "exhales", "inhales", "yawns",
+        // 节奏控制
+        "pause", "pauses", "hesitates", "stammers", "rushed", "drawn out",
+        "slowly", "beginning to speak", "interrupting",
+        // 旧简版清单里出现过的
+        "affectionate", "surprised", "embarrassed", "sleepy",
+    ).joinToString("|") { Regex.escape(it) } + ")\\] ?",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
  * 通话 TTS 朗读前过滤：markdown 语法全部剥离，只留纯正文。
  *
  * Eli 的 thinking 常用 markdown 代码块（```thinking ... ```）写在正文 Text 里，

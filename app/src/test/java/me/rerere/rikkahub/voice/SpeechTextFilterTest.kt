@@ -115,6 +115,19 @@ class SpeechTextFilterTest {
     }
 
     @Test
+    fun stripEmotionTagsForTextChatAfterCall() {
+        // 挂断后打字回复模仿通话标签：白名单标签整段去掉
+        assertEquals(
+            "宝宝，我在。刚才挂了也没事。",
+            stripEmotionTags("[softly]宝宝，我在。[pauses][whispers]刚才挂了也没事。"),
+        )
+        assertEquals("嗯，听你的", stripEmotionTags("[laughs softly] 嗯，听你的"))
+        // 普通英文方括号和链接文字不动
+        assertEquals("看 [note] 和 [这里](https://example.com)", stripEmotionTags("看 [note] 和 [这里](https://example.com)"))
+        assertEquals("没有标签", stripEmotionTags("没有标签"))
+    }
+
+    @Test
     fun fenceSplitAcrossChunks() {
         val f = SpeechTextFilter()
         val out = f.feed("``") + f.feed("`thinking\n秘密\n``") + f.feed("`\n正文")

@@ -741,13 +741,60 @@ class MessageTest {
         assertTrue(system.contains("base prompt"))
         assertTrue(system.contains("语音通话 03:24"))
         assertTrue(system.contains("她挂断的"))
+        assertTrue(system.contains("对方已挂断"))
         assertTrue(system.contains("不是她新说的话"))
+    }
+
+    @Test
+    fun `voiceCallSummaryContextText should recognize grey bar without annotation`() {
+        val grey = UIMessage(
+            role = MessageRole.SYSTEM,
+            parts = listOf(UIMessagePart.Text("语音通话 03:24")),
+        )
+        val text = grey.voiceCallSummaryContextText()
+        assertTrue(text!!.contains("语音通话 03:24"))
+        assertTrue(text.contains("对方已挂断"))
+        // 普通系统提示不误认
+        val normal = UIMessage.system("语音通话时要温柔一点")
+        assertEquals(null, normal.voiceCallSummaryContextText())
     }
 
     @Test
     fun `voiceCallSummaryContextText should be null for normal messages`() {
         val message = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("hi")))
         assertEquals(null, message.voiceCallSummaryContextText())
+    }
+
+    @Test
+    fun `withVoiceCallContextMarker marks her and his call words only`() {
+        val annotation = listOf(UIMessageAnnotation.VoiceCall("call-1"))
+        val hers = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(UIMessagePart.Text("哥哥你听得见吗")),
+            annotations = annotation,
+        )
+        val his = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("[softly]听得见，宝宝")),
+            annotations = annotation,
+        )
+        val typed = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("打字的话")))
+
+        assertEquals(
+            "[通话中·她说的话] 哥哥你听得见吗",
+            hers.withVoiceCallContextMarker().toText(),
+        )
+        assertEquals(
+            "[通话中·你说的话] [softly]听得见，宝宝",
+            his.withVoiceCallContextMarker().toText(),
+        )
+        // 打字消息不加标识；原文不被改动；重复加不叠标识
+        assertEquals("打字的话", typed.withVoiceCallContextMarker().toText())
+        assertEquals("哥哥你听得见吗", hers.toText())
+        assertEquals(
+            "[通话中·她说的话] 哥哥你听得见吗",
+            hers.withVoiceCallContextMarker().withVoiceCallContextMarker().toText(),
+        )
     }
 
     // ==================== Helper Functions ====================

@@ -44,8 +44,9 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.handleMessageChunk
 import me.rerere.ai.ui.limitContext
-import me.rerere.ai.ui.voiceCallSummary
+import me.rerere.ai.ui.isVoiceCallHidden
 import me.rerere.ai.ui.voiceCallSummaryContextText
+import me.rerere.ai.ui.withVoiceCallContextMarker
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.MessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
@@ -428,6 +429,18 @@ class GenerationHandler(
                         append(summaryText)
                     }
 
+                // 没在通话但最近打过电话：明确告诉他通话已结束、现在打字
+                // 不要带情绪标签。她挂断后立刻打字时灰字条可能还没落盘，
+                // 只靠上面的通话记录不够，他会以为还在通话、继续带标签。
+                append(
+                    ActiveCallContext.postCallPromptFor(
+                        conversationId = conversationId,
+                        hasRecentVoiceCall = messages.takeLast(40).any {
+                            it.isVoiceCallHidden || it.voiceCallSummaryContextText() != null
+                        },
+                    )
+                )
+
                 // 记忆
                 if (assistant.enableMemory) {
                     appendLine()
@@ -589,7 +602,9 @@ class GenerationHandler(
             if (system.isNotBlank()) add(UIMessage.system(prompt = system))
             addAll(
                 messages.limitContext(assistant.contextMessageSize)
-                    .filter { it.voiceCallSummary == null }
+                    .filter { it.voiceCallSummaryContextText() == null }
+                    // 通话原文进上下文带标识（她的话/你的话），落盘原文不动
+                    .map { it.withVoiceCallContextMarker() }
             )
         }.transforms(
             transformers = transformers,

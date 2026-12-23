@@ -23,6 +23,7 @@ import me.rerere.rikkahub.data.datastore.getAssistantById
 import org.json.JSONArray
 import org.json.JSONObject
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.isVoiceCallHidden
 import me.rerere.ai.ui.voiceCallSummaryContextText
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
@@ -137,10 +138,11 @@ class VoiceCallService : Service(), KoinComponent {
     private var timerJob: Job? = null
     private var cameraJob: Job? = null
     private var callingMonitorJob: Job? = null
-    // 通话中实时动向（她切 app/换页面）：攒批、Eli 空闲时触发一轮通话内生成
+    // 通话中实时动向队列（她切 app/换页面）：只排动向不带显示内容，
+    // 他说话/思考期间只入队不打断，空闲后逐条推、一次一条
     private var realtimeContextJob: Job? = null
     private val pendingContextNotes =
-        mutableListOf<Pair<me.rerere.rikkahub.realtime.RealtimeInjection.Category, String>>()
+        ArrayDeque<Pair<me.rerere.rikkahub.realtime.RealtimeInjection.Category, String>>()
     private var lastContextTriggerAtMs = 0L
     private var lastAssistantMessageId: Uuid? = null
     
@@ -361,15 +363,14 @@ class VoiceCallService : Service(), KoinComponent {
             0L
         }
         val effectiveEndedBy = if (disconnectEnded) "disconnect" else endedBy
-        // 她主动挂断（接通后挂断、响铃拒接、她打来又取消）都要让他知道并回复；
-        // 来电犹豫超时是他取消，也触发；他自己接通后挂断也要在聊天留一句。
-        // AI 响铃拒接已在 declineByAi 留过话，连接断开不额外触发。
-        val shouldNotifyReply = !disconnectEnded &&
-            (effectiveEndedBy == "user" ||
-                // 他自己挂断也要在聊天里留一句：通话轮的后续文字带通话标记
-                // 聊天框看不见，不触发这轮她只看到灰字条、他像消失了。
-                (wasAnswered && effectiveEndedBy == "assistant") ||
-                (!wasAnswered && wasIncoming && effectiveEndedBy == "timeout"))
+        // 全部结束方式都后台明确告诉他并触发回复：她挂断/拒接/取消、
+        // 犹豫长时间没接超时取消、他自己挂断、接通后断线。
+        // AI 响铃拒接已在 declineByAi 留过话（summaryAppended），不会重复触发。
+        // 响铃阶段他自己挂断/断线也要告诉他并触发回复，不能因为没接通就吞掉
+        val shouldNotifyReply = effectiveEndedBy == "user" ||
+            effectiveEndedBy == "timeout" ||
+            effectiveEndedBy == "assistant" ||
+            effectiveEndedBy == "disconnect"
 
         // 聊天框通话条（像微信）：接通过的显示时长，谁挂的都显示；
         // 响铃阶段按拒接/取消/对方已取消显示。AI 拒绝已在 declineByAi 留过条，不重复。
@@ -382,8 +383,11 @@ class VoiceCallService : Service(), KoinComponent {
             val kind = if (wasVideo) "视频通话" else "语音通话"
             val summaryText = when {
                 wasAnswered -> "$kind ${formatCallDuration(durationSeconds)}"
+                effectiveEndedBy == "disconnect" -> "$kind 连接已断开"
                 wasIncoming && effectiveEndedBy == "timeout" -> "$kind 对方已取消"
+                wasIncoming && effectiveEndedBy == "assistant" -> "$kind 对方已取消"
                 wasIncoming -> "$kind 已拒绝"
+                effectiveEndedBy == "assistant" -> "$kind 对方已拒绝"
                 else -> "$kind 已取消"
             }
             chatService.appendVoiceCallSummary(
@@ -509,6 +513,14 @@ class VoiceCallService : Service(), KoinComponent {
         }
         if (!summaryAppended) {
             summaryAppended = true
+            ActiveCallContext.recordEnded(
+                conversationId = conversationId.toString(),
+                summaryText = (if (callVideo) "视频通话" else "语音通话") + " 对方已拒绝",
+                video = callVideo,
+                incoming = false,
+                endedBy = "assistant",
+                answered = false,
+            )
             // 通话条和留言一次按顺序写入：先显示「对方已拒绝」，再显示他留的话，
             // 不让两个异步追加抢顺序。留言原文进上下文和记忆钩子。
             chatService.appendVoiceCallMessages(
@@ -1026,8 +1038,12 @@ class VoiceCallService : Service(), KoinComponent {
         if (!callAnswered || !isInCall() || usePaiVoice) return
         // 接听首句还没说完时不让画面观察抢先触发第二轮
         if (incomingGreetingJob?.isActive == true) return
+        // 他说话/思考/TTS 还在播时只攒着，不触发打断（同动向队列）
         if (_uiState.value.status != VoiceCallStatus.Listening) return
         if (pendingQueue.isNotEmpty()) return
+        if (voiceManager?.state?.value?.isSpeaking == true) return
+        if (voiceManager?.state?.value?.isThinking == true) return
+        if (customTtsState?.isSpeaking?.value == true) return
         val now = System.currentTimeMillis()
         if (now - lastVisionTriggerAtMs < 15_000) return
         pendingVisionNote = null
@@ -1133,15 +1149,17 @@ class VoiceCallService : Service(), KoinComponent {
                 override fun onClosed(reason: String) {
                     disconnectEnded = true
                     flushPendingCallTranscript()
-                    // 断线不自动关界面：留在通话页显示原因，用户点挂断退出
-                    _uiState.update {
-                        it.copy(
-                            status = VoiceCallStatus.Error,
-                            errorMessage = "连接已断开：$reason",
-                        )
-                    }
                     paiVoiceFrameJob?.cancel()
                     paiVoiceFrameJob = null
+                    // 断线当下就结束通话：后台明确告诉他连接已断开并触发回复，
+                    // 不能等她点挂断——她直接退出页面时他就永远不知道断了。
+                    // 通话页收到事件自动退回聊天，他的回复会留在聊天里。
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        if (isInCall()) {
+                            endCall(endedBy = "disconnect")
+                            _aiHangUpEvent.value = System.currentTimeMillis()
+                        }
+                    }
                 }
 
                 override fun onPlayingChanged(playing: Boolean) {
@@ -1241,9 +1259,19 @@ class VoiceCallService : Service(), KoinComponent {
             .joinToString("\n\n")
         recentMessages.forEach { msg ->
             if (msg.voiceCallSummaryContextText() != null) return@forEach
-            val text = msg.parts.filterIsInstance<UIMessagePart.Text>()
+            val rawText = msg.parts.filterIsInstance<UIMessagePart.Text>()
                 .joinToString("") { it.text }.trim()
-            if (text.isBlank()) return@forEach
+            if (rawText.isBlank()) return@forEach
+            // 通话原文带标识发给后端，分清通话里说的和打字聊的
+            val text = if (msg.isVoiceCallHidden) {
+                when (msg.role) {
+                    MessageRole.USER -> "[通话中·她说的话] $rawText"
+                    MessageRole.ASSISTANT -> "[通话中·你说的话] $rawText"
+                    else -> rawText
+                }
+            } else {
+                rawText
+            }
             val role = when (msg.role) {
                 MessageRole.USER -> "user"
                 MessageRole.ASSISTANT -> "assistant"
@@ -1536,7 +1564,7 @@ class VoiceCallService : Service(), KoinComponent {
     private fun startCallingMonitor() {
         callingMonitorJob?.cancel()
         callingMonitorJob = serviceScope.launch {
-            delay(8000) // 8秒超时
+            delay(30_000) // 与来电页一致：犹豫 30 秒没接，他取消
             
             if (_uiState.value.status == VoiceCallStatus.Calling) {
                 Log.d(TAG, "来电超时，自动挂断")
@@ -1559,13 +1587,14 @@ class VoiceCallService : Service(), KoinComponent {
     }
 
     /**
-     * 通话中实时动向进通话上下文：订阅实时注入的直播流，她切 app/换页面/
-     * 回桌面/回橘瓣、在别的软件打字聊天、来系统通知，当下就攒进待注入
-     * （心潮 BACKEND 类不走这里，它单独走桥）。攒批 1.5 秒合并快速切换，
-     * Eli 空闲（Listening 且没排队输入）且距上次触发 ≥15 秒时触发一轮
-     * 通话内生成，他可自然开口、也可回「·」不说话；忙时先攒着。
+     * 通话中实时动向队列：订阅实时注入的直播流，她切 app/换页面/回桌面/
+     * 回橘瓣、在别的软件打字聊天、来系统通知，只把「她的动向」排进队列
+     * （聊天原文/打字内容/通知正文等显示内容不进队列；心潮单独走桥）。
+     * 他说话、思考、TTS 还在播、或有她排队的话没处理时，动向只排队，
+     * 绝不触发新一轮打断他；等他说完且空闲稳定下来，才推队首一条，
+     * 其余留在队列里，间隔至少 15 秒再推下一条，不一下子全发。
      * 落盘记录不被这一轮吃掉（见 triggerVoiceCallContextReply），
-     * 他沉默时她下一句话那轮注入块还会带上，不会丢。
+     * 他沉默时她下一句话那轮注入块还会逐条带上，不会丢。
      */
     private fun startRealtimeCallContext() {
         realtimeContextJob?.cancel()
@@ -1574,67 +1603,68 @@ class VoiceCallService : Service(), KoinComponent {
         realtimeContextJob = serviceScope.launch {
             launch {
                 me.rerere.rikkahub.realtime.RealtimeInjection.liveRecords.collect { record ->
-                    if (record.category ==
-                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND
-                    ) return@collect
-                    fun oneLine(t: String) = t.replace(Regex("\\s+"), " ").trim().take(200)
-                    val where = listOf(oneLine(record.app), oneLine(record.title))
-                        .filter { it.isNotBlank() }.joinToString(" · ")
-                    val note = when (record.category) {
-                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH -> when {
-                            record.text == "回到了橘瓣" -> "她刚切回了橘瓣。"
-                            record.title.isNotBlank() && record.text.startsWith("在") ->
-                                "她刚${oneLine(record.text)}。"
-                            record.title.isNotBlank() ->
-                                "她刚${oneLine(record.text)}，在「${oneLine(record.title)}」窗口。"
-                            else -> "她刚${oneLine(record.text)}。"
-                        }
-                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.CHAT -> "她在$where 的动静：${oneLine(record.text)}。"
-                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.NOTIFICATION -> "她刚收到系统通知（$where）：${oneLine(record.text)}。"
-                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND -> return@collect
-                    }
+                    // 只推她的动向，不推显示内容；后端（心潮）不进动向队列
+                    val note = me.rerere.rikkahub.realtime.RealtimeInjection
+                        .movementOnlyText(record) ?: return@collect
                     synchronized(pendingContextNotes) {
-                        if (pendingContextNotes.lastOrNull()?.second != note) {
-                            pendingContextNotes.add(record.category to note)
-                            // 只留最近几条动向，旧的没必要再带
-                            while (pendingContextNotes.size > 8) pendingContextNotes.removeAt(0)
+                        // 只是出去又马上回来、中间没打字没通知：当没发生，
+                        // 队列里的纯切软件动向一并作废，不打扰他
+                        if (note == "她刚切回橘瓣" && pendingContextNotes.isNotEmpty() &&
+                            pendingContextNotes.all {
+                                it.first == me.rerere.rikkahub.realtime
+                                    .RealtimeInjection.Category.APP_SWITCH
+                            }
+                        ) {
+                            pendingContextNotes.clear()
+                        } else if (pendingContextNotes.lastOrNull()?.second != note) {
+                            // 连续相同的动向只排一条（整屏快照不能刷屏排队）
+                            pendingContextNotes.addLast(record.category to note)
+                            // 队列精简：最多攒 12 条，超了丢最旧的
+                            while (pendingContextNotes.size > 12) {
+                                pendingContextNotes.removeFirst()
+                            }
                         }
                     }
-                    dbg("CALL CTX", note)
+                    dbg("CALL CTX QUEUE", note)
                 }
             }
+            // 他忙到什么时候：说话/思考/播放/排队输入一停，空闲稳定 4 秒才推，
+            // 免得句与句的间隙把动向塞进去打断他还没说完的话
+            var lastBusyAtMs = System.currentTimeMillis()
             while (isActive) {
                 delay(1500)
-                if (!callAnswered || !isInCall()) continue
-                val notes = synchronized(pendingContextNotes) { pendingContextNotes.toList() }
-                if (notes.isEmpty()) continue
-                // 只是出去又马上回来、中间没打字没通知：当没发生，不打扰；
-                // 有聊天/通知动向时哪怕已经切回来也要带给他。
-                if (notes.size >= 2 && notes.last().second == "她刚切回了橘瓣。" &&
-                    notes.all {
-                        it.first ==
-                            me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH
-                    }
-                ) {
-                    synchronized(pendingContextNotes) { pendingContextNotes.clear() }
+                if (!callAnswered || !isInCall()) {
+                    lastBusyAtMs = System.currentTimeMillis()
                     continue
                 }
-                if (_uiState.value.status != VoiceCallStatus.Listening) continue
-                if (pendingQueue.isNotEmpty()) continue
-                // 接听首句生成中先攒着动向，不并发触发第二轮回复
-                if (incomingGreetingJob?.isActive == true) continue
+                val busy = _uiState.value.status != VoiceCallStatus.Listening ||
+                    pendingQueue.isNotEmpty() ||
+                    incomingGreetingJob?.isActive == true ||
+                    voiceManager?.state?.value?.isSpeaking == true ||
+                    voiceManager?.state?.value?.isThinking == true ||
+                    customTtsState?.isSpeaking?.value == true
+                if (busy) {
+                    // 他在说话/思考：动向只排队，不触发、不打断
+                    lastBusyAtMs = System.currentTimeMillis()
+                    continue
+                }
                 val now = System.currentTimeMillis()
+                if (now - lastBusyAtMs < 4_000) continue
                 if (now - lastContextTriggerAtMs < 15_000) continue
-                synchronized(pendingContextNotes) { pendingContextNotes.clear() }
+                // 一次只推队首一条，其余留在队列里等下一轮
+                val head = synchronized(pendingContextNotes) {
+                    if (pendingContextNotes.isEmpty()) null
+                    else pendingContextNotes.removeFirst()
+                } ?: continue
                 lastContextTriggerAtMs = now
-                val contextNote = notes.joinToString("") { it.second }
+                val contextNote = head.second + "。"
                 if (usePaiVoice) {
                     // PaiVoice 没有系统事件通道：静默 text 递动向，触发语
                     // 不记字幕不写回窗口，只留他的回复（同接听首句机制）。
                     val instruction = "[后台静默带入，她看不见这一段] " +
                         "你们正在通话，这是她此刻的动向：$contextNote" +
                         "这不是她说的话，她没有在等你回复。自然地心里有数即可，" +
-                        "不要说「我看到你……」式的监控腔；想开口就简短自然地说，" +
+                        "不要复述，不要猜具体内容；想开口就简短自然地说，" +
                         "不想开口只回一个「·」。"
                     flushPendingCallTranscript()
                     suppressPaiVoiceGreetingEcho = true
