@@ -78,8 +78,7 @@ object XinchaoInjector {
                 if (ctx.isNotBlank()) {
                     Log.d(TAG, "Context fetched: ${ctx.take(80)}...")
                     // 标题下动态标签：此刻：想她（涌）、牵挂（涨）、分享欲（平）；情绪 平静
-                    val drivesPart = ctx.substringAfter("当前驱力：", "").substringBefore("
-")
+                    val drivesPart = ctx.substringAfter("当前驱力：", "").substringBefore("\n")
                     if (drivesPart.isNotBlank()) {
                         val items = drivesPart.split("；").mapNotNull { seg ->
                             val name = seg.substringBefore("=").split("、").first().substringBefore("：").trim()
