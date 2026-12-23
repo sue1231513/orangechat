@@ -77,12 +77,14 @@ object XinchaoInjector {
                 val ctx = json.optString("additionalContext", "")
                 if (ctx.isNotBlank()) {
                     Log.d(TAG, "Context fetched: ${ctx.take(80)}...")
-                    // 标题下动态标签：此刻：想她（涌）、牵挂（涨） -> 心潮：想她·涌
-                    val m = Regex("此刻[：:]\\s*([^；;\\n]+)").find(ctx)
-                    val first = m?.groupValues?.get(1)?.split("、")?.firstOrNull()?.trim()
-                    if (!first.isNullOrBlank()) {
-                        val label = "心潮：" + first.replace("（", "·").replace("）", "").replace("(", "·").replace(")", "")
-                        XinchaoStatus.label(label)
+                    // 标题下动态标签：真实格式 当前驱力：想她、想黏着她…=0.891；…
+                    val dm = Regex("当前驱力[：:]\s*([^；;]+)").find(ctx)
+                    val seg = dm?.groupValues?.get(1)?.trim()
+                    if (!seg.isNullOrBlank()) {
+                        val name = seg.substringBefore("=").split("、").first().trim()
+                        val v = seg.substringAfter("=", "").trim().toDoubleOrNull() ?: 0.0
+                        val tier = when { v >= 0.8 -> "涌"; v >= 0.6 -> "涨"; v >= 0.4 -> "平"; else -> "静" }
+                        XinchaoStatus.label("心潮：" + name + "·" + tier)
                     }
                 }
                 return ctx
