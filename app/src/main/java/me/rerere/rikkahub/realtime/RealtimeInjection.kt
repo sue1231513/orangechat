@@ -211,7 +211,7 @@ object RealtimeInjection {
      * 没有新记录时返回空串，不占上下文。
      * 切回橘瓣之前的聊天快照不注入（见 onReturnToOrangeChat）。
      */
-    fun injectionBlock(): String = synchronized(lock) {
+    fun injectionBlock(advanceWatermark: Boolean = true): String = synchronized(lock) {
         // 整段持锁：聊天与主动消息并发调用时水位只推进一次，同一批记录不重复注入
         val now = System.currentTimeMillis()
         // 只带新记录：水位之前的（尤其旧通知）注入过就不再带
@@ -222,7 +222,10 @@ object RealtimeInjection {
         val queried = query(since, limit = 40)
         if (queried.isEmpty()) return@synchronized ""
         // 本次带走的推进水位，下次只带更新的（被切回截断挡下的聊天快照也算带走，不再重试注入）
-        try {
+        // advanceWatermark=false 是窥视：响铃决策/通话内触发这类可能沉默
+        // 或被作废的轮次不能把水位吃掉，不然他没开口动向就从上下文消失，
+        // 她下一句话那轮再也带不上。
+        if (advanceWatermark) try {
             appContext?.let { File(it.filesDir, WATERMARK_FILE).writeText(queried.maxOf { r -> r.atMs }.toString()) }
         } catch (_: Exception) {}
         val cutoff = chatCutoffMs()

@@ -716,7 +716,7 @@ class ChatService(
                 .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
             val event = buildString {
                 append(XinchaoInjector.consumePendingSignals())
-                append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
+                append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock(advanceWatermark = false))
                 appendLine()
                 append(
                     "[来电 · 后台静默带入，她看不见这一段] 现在是 $now。" +
@@ -728,10 +728,9 @@ class ChatService(
                         "只说正文，不要 markdown、thinking、代码、JSON，也不要提系统事件或工具。"
                 )
             }
-            val messages = history + UIMessage(
-                role = MessageRole.SYSTEM,
-                parts = listOf(UIMessagePart.Text(event)),
-            )
+            // 事件走 extraSystemPrompt 进顶层系统层：尾部 SYSTEM 中转常丢，
+            // 他就不知道来电/动向（灰字条同理已改顶层）。
+            val messages = history
             var toolDecision: Boolean? = null
             var replyText = ""
             // 走正常生成管线（记忆/外置记忆召回都在 GenerationHandler 里），
@@ -773,6 +772,7 @@ class ChatService(
                 maxSteps = 1,
                 conversationId = conversationId.toString(),
                 onlyProvidedTools = true,
+                extraSystemPrompt = event,
             ).collect { chunk ->
                 if (chunk is GenerationChunk.Messages) {
                     replyText = chunk.messages.drop(messages.size)
@@ -1090,10 +1090,11 @@ class ChatService(
                     ?: return@launch
                 // 事件只进系统层末尾；助手提示/记忆/通话状态/灰字条由
                 // GenerationHandler 统一拼顶层系统层，不在这里重复拼。
+                // 不在这里 injectionBlock()：它会推进水位吃掉落盘记录，
+                // 他这轮回「·」沉默后动向就从上下文消失。动向细节已由
+                // VoiceCallService 的 live 笔记带进 contextNote，落盘记录
+                // 留给她下一句话那轮正常注入。
                 val eventNote = buildString {
-                    append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
-                    appendLine()
-                    appendLine()
                     if (mustReply) {
                         append("[她刚接听了你的来电 · 后台静默带入，她看不见这一段] ")
                         append(contextNote)
@@ -1128,10 +1129,7 @@ class ChatService(
                     base.map { m -> m.copy(parts = m.parts.filterNot { p -> p is UIMessagePart.Reasoning }) }
                 }
                 val nodeCountBefore = currentConversation.messageNodes.size
-                val messages = historyMessages + UIMessage(
-                    role = MessageRole.SYSTEM,
-                    parts = listOf(UIMessagePart.Text(eventNote)),
-                )
+                val messages = historyMessages
 
                 val tools = buildList {
                     addAll(localTools.getTools(assistant.localTools, me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
@@ -1181,6 +1179,7 @@ class ChatService(
                     tools = tools,
                     maxSteps = 16,
                     conversationId = conversationId.toString(),
+                    extraSystemPrompt = eventNote,
                 ).collect { chunk ->
                     if (chunk is GenerationChunk.Messages) {
                         replyText = chunk.messages.drop(messages.size)
@@ -1343,12 +1342,9 @@ class ChatService(
             } + "只说正文，不要 markdown、thinking、代码、情绪标签或舞台说明，" +
                 "不要提系统事件、后台提示或工具，也不要只回「·」或 [PASS]。"
 
-            // 事件放系统层末尾：不是她说的话，也不会存进聊天记录。
-            // 助手提示/记忆/灰字条由 GenerationHandler 拼顶层系统层。
-            val messages = historyMessages + UIMessage(
-                role = MessageRole.SYSTEM,
-                parts = listOf(UIMessagePart.Text(eventDescription)),
-            )
+            // 事件走 extraSystemPrompt 进顶层系统层：不是她说的话，
+            // 不会存进聊天记录，尾部 SYSTEM 被中转丢的问题也不再有。
+            val messages = historyMessages
 
             // 走正常生成管线（流式）：直连 provider 非流式 generateText 在
             // 历史以 assistant+system 结尾时常返回空/只回思考，挂断回复就丢了。
@@ -1373,6 +1369,7 @@ class ChatService(
                     maxSteps = 1,
                     conversationId = conversationId.toString(),
                     onlyProvidedTools = true,
+                    extraSystemPrompt = eventDescription,
                 ).collect { chunk ->
                     if (chunk is GenerationChunk.Messages) {
                         replyText = chunk.messages.drop(messages.size)
@@ -1631,7 +1628,12 @@ class ChatService(
                     }
                 },
                 assistant = assistant,
-                conversationSystemPrompt = (conversation.customSystemPrompt ?: "") + XinchaoInjector.consumePendingSignals() + me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock(),
+                conversationSystemPrompt = conversation.customSystemPrompt,
+                // 心潮信号+实时动向无条件进顶层系统层：拼在
+                // conversationSystemPrompt 里时，助手没开「允许对话单独
+                // 重写 system prompt」就整段被丢，通话/聊天都看不到动向。
+                extraSystemPrompt = XinchaoInjector.consumePendingSignals() +
+                    me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock(),
                 workspaceCwd = conversation.workspaceCwd,
                 memories = if (assistant.useGlobalMemory) {
                     memoryRepository.getGlobalMemories()

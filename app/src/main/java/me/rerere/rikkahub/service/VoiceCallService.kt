@@ -139,7 +139,8 @@ class VoiceCallService : Service(), KoinComponent {
     private var callingMonitorJob: Job? = null
     // 通话中实时动向（她切 app/换页面）：攒批、Eli 空闲时触发一轮通话内生成
     private var realtimeContextJob: Job? = null
-    private val pendingContextNotes = mutableListOf<String>()
+    private val pendingContextNotes =
+        mutableListOf<Pair<me.rerere.rikkahub.realtime.RealtimeInjection.Category, String>>()
     private var lastContextTriggerAtMs = 0L
     private var lastAssistantMessageId: Uuid? = null
     
@@ -564,9 +565,9 @@ class VoiceCallService : Service(), KoinComponent {
         startCallTimer()
         // 通话悬浮球：接通就挂上（通话页上自动藏，切去别处露出来），挂断消失
         CallFloatingBubbleService.show(this, conversationId.toString(), callStartTime)
-        // 通话中她切 app/换页面，实时动向进通话上下文（本地路径；
-        // PaiVoice 后端生成不走这条，她下一句话时靠后端上下文）
-        if (!usePaiVoice) startRealtimeCallContext()
+        // 通话中她切 app/换页面/打字/来通知，实时动向进通话上下文。
+        // 本地路径触发通话内生成，PaiVoice 路径静默 text 递给后端。
+        startRealtimeCallContext()
 
         val micGranted = checkSelfPermission(
             android.Manifest.permission.RECORD_AUDIO
@@ -1559,10 +1560,12 @@ class VoiceCallService : Service(), KoinComponent {
 
     /**
      * 通话中实时动向进通话上下文：订阅实时注入的直播流，她切 app/换页面/
-     * 回桌面/回橘瓣当下就攒进待注入。攒批 1.5 秒合并快速切换，Eli 空闲
-     * （Listening 且没排队输入）且距上次触发 ≥15 秒时，触发一轮通话内生成，
-     * 他可自然开口、也可回「·」不说话；忙时先攒着，空闲了再带，
-     * 她先开口的话那轮注入块本身也带落盘的动向，不重复念。
+     * 回桌面/回橘瓣、在别的软件打字聊天、来系统通知，当下就攒进待注入
+     * （心潮 BACKEND 类不走这里，它单独走桥）。攒批 1.5 秒合并快速切换，
+     * Eli 空闲（Listening 且没排队输入）且距上次触发 ≥15 秒时触发一轮
+     * 通话内生成，他可自然开口、也可回「·」不说话；忙时先攒着。
+     * 落盘记录不被这一轮吃掉（见 triggerVoiceCallContextReply），
+     * 他沉默时她下一句话那轮注入块还会带上，不会丢。
      */
     private fun startRealtimeCallContext() {
         realtimeContextJob?.cancel()
@@ -1571,22 +1574,30 @@ class VoiceCallService : Service(), KoinComponent {
         realtimeContextJob = serviceScope.launch {
             launch {
                 me.rerere.rikkahub.realtime.RealtimeInjection.liveRecords.collect { record ->
-                    if (record.category !=
-                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH
+                    if (record.category ==
+                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND
                     ) return@collect
-                    val note = when {
-                        record.text == "回到了橘瓣" -> "她刚切回了橘瓣。"
-                        record.title.isNotBlank() && record.text.startsWith("在") ->
-                            "她刚${record.text}。"
-                        record.title.isNotBlank() ->
-                            "她刚${record.text}，在「${record.title}」窗口。"
-                        else -> "她刚${record.text}。"
+                    fun oneLine(t: String) = t.replace(Regex("\\s+"), " ").trim().take(200)
+                    val where = listOf(oneLine(record.app), oneLine(record.title))
+                        .filter { it.isNotBlank() }.joinToString(" · ")
+                    val note = when (record.category) {
+                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH -> when {
+                            record.text == "回到了橘瓣" -> "她刚切回了橘瓣。"
+                            record.title.isNotBlank() && record.text.startsWith("在") ->
+                                "她刚${oneLine(record.text)}。"
+                            record.title.isNotBlank() ->
+                                "她刚${oneLine(record.text)}，在「${oneLine(record.title)}」窗口。"
+                            else -> "她刚${oneLine(record.text)}。"
+                        }
+                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.CHAT -> "她在$where 的动静：${oneLine(record.text)}。"
+                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.NOTIFICATION -> "她刚收到系统通知（$where）：${oneLine(record.text)}。"
+                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND -> return@collect
                     }
                     synchronized(pendingContextNotes) {
-                        if (pendingContextNotes.lastOrNull() != note) {
-                            pendingContextNotes.add(note)
+                        if (pendingContextNotes.lastOrNull()?.second != note) {
+                            pendingContextNotes.add(record.category to note)
                             // 只留最近几条动向，旧的没必要再带
-                            while (pendingContextNotes.size > 4) pendingContextNotes.removeAt(0)
+                            while (pendingContextNotes.size > 8) pendingContextNotes.removeAt(0)
                         }
                     }
                     dbg("CALL CTX", note)
@@ -1597,8 +1608,14 @@ class VoiceCallService : Service(), KoinComponent {
                 if (!callAnswered || !isInCall()) continue
                 val notes = synchronized(pendingContextNotes) { pendingContextNotes.toList() }
                 if (notes.isEmpty()) continue
-                // 出去又马上回来（攒批窗口内）：当没发生，不打扰
-                if (notes.size >= 2 && notes.last() == "她刚切回了橘瓣。") {
+                // 只是出去又马上回来、中间没打字没通知：当没发生，不打扰；
+                // 有聊天/通知动向时哪怕已经切回来也要带给他。
+                if (notes.size >= 2 && notes.last().second == "她刚切回了橘瓣。" &&
+                    notes.all {
+                        it.first ==
+                            me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH
+                    }
+                ) {
                     synchronized(pendingContextNotes) { pendingContextNotes.clear() }
                     continue
                 }
@@ -1610,14 +1627,31 @@ class VoiceCallService : Service(), KoinComponent {
                 if (now - lastContextTriggerAtMs < 15_000) continue
                 synchronized(pendingContextNotes) { pendingContextNotes.clear() }
                 lastContextTriggerAtMs = now
-                generation++
-                ttsSentLength = 0
-                lastAssistantText = ""
-                chatService.triggerVoiceCallContextReply(
-                    conversationId = conversationId,
-                    contextNote = notes.joinToString(""),
-                    callId = callRecordId ?: "",
-                )
+                val contextNote = notes.joinToString("") { it.second }
+                if (usePaiVoice) {
+                    // PaiVoice 没有系统事件通道：静默 text 递动向，触发语
+                    // 不记字幕不写回窗口，只留他的回复（同接听首句机制）。
+                    val instruction = "[后台静默带入，她看不见这一段] " +
+                        "你们正在通话，这是她此刻的动向：$contextNote" +
+                        "这不是她说的话，她没有在等你回复。自然地心里有数即可，" +
+                        "不要说「我看到你……」式的监控腔；想开口就简短自然地说，" +
+                        "不想开口只回一个「·」。"
+                    flushPendingCallTranscript()
+                    suppressPaiVoiceGreetingEcho = true
+                    lastTypedText = instruction
+                    lastTypedAtMs = System.currentTimeMillis()
+                    _uiState.update { it.copy(status = VoiceCallStatus.Processing) }
+                    paiVoiceClient?.sendTextAfterStart(instruction)
+                } else {
+                    generation++
+                    ttsSentLength = 0
+                    lastAssistantText = ""
+                    chatService.triggerVoiceCallContextReply(
+                        conversationId = conversationId,
+                        contextNote = contextNote,
+                        callId = callRecordId ?: "",
+                    )
+                }
             }
         }
     }
@@ -1675,7 +1709,7 @@ class VoiceCallService : Service(), KoinComponent {
 
         fun requestAiHangUp(context: Context): Boolean {
             val instance = liveInstance
-            if (instance == null || !instance.isInCall()) return false
+            if (instance == null || !isInCall()) return false
             pendingEndedBy = "assistant"
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 instance.endCall(endedBy = "assistant")

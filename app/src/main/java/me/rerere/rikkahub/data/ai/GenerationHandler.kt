@@ -104,6 +104,10 @@ class GenerationHandler(
         maxSteps: Int = 256,
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
         conversationSystemPrompt: String? = null,
+        // 后台静默注入（实时动向/心潮/通话事件）：无条件拼进顶层系统层。
+        // 不能塞 conversationSystemPrompt——助手没开「允许对话单独重写
+        // system prompt」（默认关）时那一整段会被丢弃，动向就永远进不了上下文。
+        extraSystemPrompt: String? = null,
         workspaceCwd: String? = null,
         pluginPromptInjections: List<String> = emptyList(),
         conversationId: String? = null,
@@ -189,6 +193,7 @@ class GenerationHandler(
                     stream = assistant.streamOutput,
                     processingStatus = processingStatus,
                     conversationSystemPrompt = conversationSystemPrompt,
+                    extraSystemPrompt = extraSystemPrompt,
                     workspaceCwd = workspaceCwd,
                     conversationId = conversationId,
                 )
@@ -386,6 +391,7 @@ class GenerationHandler(
         stream: Boolean,
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
         conversationSystemPrompt: String? = null,
+        extraSystemPrompt: String? = null,
         workspaceCwd: String? = null,
         conversationId: String? = null,
     ) {
@@ -399,6 +405,10 @@ class GenerationHandler(
                     }
                 if (effectiveSystemPrompt.isNotBlank()) {
                     append(effectiveSystemPrompt)
+                }
+                if (!extraSystemPrompt.isNullOrBlank()) {
+                    appendLine()
+                    append(extraSystemPrompt)
                 }
 
                 // 当前通话状态（语音/视频、已通时长）：只进系统层、不落聊天记录，
