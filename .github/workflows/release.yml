@@ -27,10 +27,16 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
-      - name: Enable corepack and install pnpm
+      - name: Build web UI
         run: |
           corepack enable pnpm
-          pnpm --version
           cd web-ui
           pnpm install --frozen-lockfile
+          pnpm build
+      - name: Gradle Build Debug
+        run: ./gradlew assembleDebug
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: elian-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
