@@ -76,6 +76,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.LocalTools
 import me.rerere.rikkahub.data.ai.tools.SystemTools
 import me.rerere.rikkahub.data.ai.tools.ToolNaming
+import me.rerere.rikkahub.data.ai.tools.createAnswerVoiceCallTool
 import me.rerere.rikkahub.data.ai.tools.createSearchTools
 import me.rerere.rikkahub.data.ai.tools.createSkillTools
 import me.rerere.rikkahub.data.ai.tools.createWorkspaceTools
@@ -662,9 +663,11 @@ class ChatService(
     data class VoiceCallAnswerDecision(val accept: Boolean, val message: String = "")
 
     /**
-     * 楠楠突然打来电话：让 AI 知道并自己选择接不接。
-     * 带当前窗口最近上下文 + 当前时间问当前窗口模型，只回 JSON；
-     * 决定过程不写进聊天记录。模型出错/解析不了时默认接听，不把电话卡死。
+     * 楠楠突然打来电话：触发他一次真实回复，连接当前窗口上下文。
+     * 他先自然说一句话，再调用 answer_voice_call 工具发出接/拒信号；
+     * 后台只认工具信号，不靠解析文字猜。接通时这句话是通话第一句，
+     * 拒接时先显示「对方已拒绝」，再把这句话留给她。
+     * 模型出错/没调工具时默认接听，不把电话卡死。
      */
     suspend fun decideVoiceCallAnswer(conversationId: Uuid, video: Boolean): VoiceCallAnswerDecision {
         return try {
@@ -677,44 +680,80 @@ class ChatService(
                 ?: settings.getCurrentAssistant()
             val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
                 ?: return VoiceCallAnswerDecision(true)
-            val provider = model.findProvider(settings.providers)
-                ?: return VoiceCallAnswerDecision(true)
-            val history = conversation.currentMessages.takeLast(20)
+            // 完整连接当前窗口上下文（GenerationHandler 按助手上下文长度截取），
+            // 只剥 Reasoning 避免签名问题；心潮/实时注入也照常带入这一轮。
+            val history = conversation.currentMessages
                 .map { m -> m.copy(parts = m.parts.filterNot { it is UIMessagePart.Reasoning }) }
             val now = java.time.LocalDateTime.now()
                 .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
-            val event = "[系统事件] 现在是 $now。她突然给你打来${if (video) "视频" else "语音"}电话，正在响铃等你接。" +
-                "接不接由你自己决定：想接就接，不想接、没心情、想让她等一会儿，也可以不接。" +
-                "只输出一行 JSON，不要别的文字：{\"accept\":true} 或 {\"accept\":false,\"message\":\"不接时留给她的一句话\"}"
-            val messages = buildList {
-                if (assistant.systemPrompt.isNotEmpty()) {
-                    add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(assistant.systemPrompt))))
-                }
-                addAll(history)
-                add(UIMessage.user(event))
+            val event = buildString {
+                append(XinchaoInjector.consumePendingSignals())
+                append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
+                appendLine()
+                append(
+                    "[来电 · 后台静默带入，她看不见这一段] 现在是 $now。" +
+                        "她突然给你打来${if (video) "视频" else "语音"}电话，正在响铃等你接。" +
+                        "接不接由你自己决定：想接就接，不想接、没心情、想让她等一会儿，也可以不接。" +
+                        "先结合你们刚才聊的上下文，自然地对她说一两句短话，然后立刻调用 answer_voice_call 工具：" +
+                        "接听传 accept=true，你刚说的话就是接通后你说的第一句；" +
+                        "不接传 accept=false，她会先看到「对方已拒绝」，再看到你刚留的话。" +
+                        "只说正文，不要 markdown、thinking、代码、JSON，也不要提系统事件或工具。"
+                )
             }
-            val result = providerManager.getProviderByType(provider).generateText(
-                providerSetting = provider,
-                messages = messages,
-                params = TextGenerationParams(
-                    model = model,
-                    temperature = assistant.temperature,
-                    topP = assistant.topP,
-                    maxTokens = 200,
-                    reasoningLevel = assistant.reasoningLevel,
-                    customHeaders = assistant.customHeaders + model.customHeaders,
-                    customBody = assistant.customBodies + model.customBodies,
-                ),
+            val messages = history + UIMessage(
+                role = MessageRole.SYSTEM,
+                parts = listOf(UIMessagePart.Text(event)),
             )
-            val reply = result.choices[0].message?.toText()?.trim().orEmpty()
-            val accept = when {
-                reply.contains("\"accept\"\\s*:\\s*true".toRegex()) -> true
-                reply.contains("\"accept\"\\s*:\\s*false".toRegex()) -> false
-                reply.contains("不接") || reply.contains("拒绝") -> false
+            var toolDecision: Boolean? = null
+            var replyText = ""
+            // 走正常生成管线（记忆/外置记忆召回都在 GenerationHandler 里），
+            // 这一轮只给接听工具；他调完工具就停，不让工具结果再触发第二轮回复。
+            // 响铃决策不能卡在工具审批上，本轮本地关掉强制确认。
+            generationHandler.generateText(
+                settings = settings.copy(
+                    forceConfirmToolCalls = false,
+                    autoApproveAllTools = true,
+                ),
+                model = model,
+                messages = messages,
+                assistant = assistant.copy(allowSkipReply = false),
+                memories = if (assistant.useGlobalMemory) {
+                    memoryRepository.getGlobalMemories()
+                } else {
+                    memoryRepository.getMemoriesOfAssistant(assistant.id.toString())
+                },
+                tools = if (model.abilities.contains(ModelAbility.TOOL)) {
+                    listOf(createAnswerVoiceCallTool { toolDecision = it })
+                } else {
+                    emptyList()
+                },
+                // 只生成一轮：工具执行完就结束，不让工具结果再触发第二句回复
+                maxSteps = 1,
+                conversationId = conversationId.toString(),
+            ).collect { chunk ->
+                if (chunk is GenerationChunk.Messages) {
+                    replyText = chunk.messages.drop(messages.size)
+                        .filter { it.role == MessageRole.ASSISTANT }
+                        .flatMap { it.parts }
+                        .filterIsInstance<UIMessagePart.Text>()
+                        .joinToString("") { it.text }
+                        .trim()
+                }
+            }
+
+            // 兜底：个别模型不调工具只回文字/JSON 时才解析文字，正常路径只认工具信号。
+            val jsonMessage = "\"message\"\\s*:\\s*\"([^\"]*)\"".toRegex()
+                .find(replyText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val accept = toolDecision ?: when {
+                replyText.contains("\"accept\"\\s*:\\s*false".toRegex()) -> false
+                replyText.contains("\"accept\"\\s*:\\s*true".toRegex()) -> true
                 else -> true
             }
-            val message = "\"message\"\\s*:\\s*\"([^\"]*)\"".toRegex()
-                .find(reply)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val message = (if (replyText.startsWith("{")) jsonMessage else replyText)
+                .removeSuffix("[JUMP]")
+                .trim()
+                .takeUnless { it == "[SKIP]" || it == "·" || it == "[PASS]" }
+                .orEmpty()
             VoiceCallAnswerDecision(accept, message)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -981,7 +1020,14 @@ class ChatService(
      * 他不想开口只回「·」或 [PASS]，不显示不存记录。
      * 调用方（VoiceCallService）保证 Eli 空闲时才触发，并做节流合并。
      */
-    fun triggerVoiceCallContextReply(conversationId: Uuid, contextNote: String, callId: String) {
+    fun triggerVoiceCallContextReply(
+        conversationId: Uuid,
+        contextNote: String,
+        callId: String,
+        // 视频画面观察（VisionChain 描述）：他本来就看得见，可以自然提画面，
+        // 不套实时动向那套「不要说我看到你」的监控腔禁令
+        videoObservation: Boolean = false,
+    ) {
         appScope.launch(Dispatchers.IO) {
             try {
                 val session = getOrCreateSession(conversationId)
@@ -1024,13 +1070,24 @@ class ChatService(
                     append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
                     appendLine()
                     appendLine()
-                    append("[通话中的实时动向 · 后台静默带入，她看不见这一段] ")
-                    append(contextNote)
-                    append(
-                        "你们正在通话，这是你本来就知道的她此刻的动向，不是她说的话，" +
-                            "她没有在等你回复。自然地心里有数即可，不要说「我看到你……」式的监控腔；" +
-                            "想开口就简短自然地说，不想开口只回一个「·」。"
-                    )
+                    if (videoObservation) {
+                        append("[视频通话画面 · 后台静默带入，她看不见这一段] ")
+                        append(contextNote)
+                        append(
+                            "你们正在视频通话，这是你从她的摄像头画面里看到的，不是她说的话，" +
+                                "她没有在等你回复。像真人视频一样自然，心里有数即可，" +
+                                "不用每次都汇报你看到了什么；想开口就简短自然地说，" +
+                                "不想开口只回一个「·」。"
+                        )
+                    } else {
+                        append("[通话中的实时动向 · 后台静默带入，她看不见这一段] ")
+                        append(contextNote)
+                        append(
+                            "你们正在通话，这是你本来就知道的她此刻的动向，不是她说的话，" +
+                                "她没有在等你回复。自然地心里有数即可，不要说「我看到你……」式的监控腔；" +
+                                "想开口就简短自然地说，不想开口只回一个「·」。"
+                        )
+                    }
                 }
 
                 val historyMessages = currentConversation.currentMessages.let {

@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -14,6 +15,44 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.service.VoiceCallService
 import me.rerere.common.android.Logging
+
+/**
+ * 她拨来电话、正在响铃时专用的接听决策工具。
+ * 后台不靠解析他的文字猜接/拒：他先自然说一句话，再调用这个工具发出信号，
+ * 系统收到信号才真正接通或拒接。只在接听决策这一轮生成里提供，不进普通聊天工具表。
+ */
+fun createAnswerVoiceCallTool(onDecision: (Boolean) -> Unit): Tool = Tool(
+    name = "answer_voice_call",
+    description = "Answer or decline the incoming call that is ringing right now. " +
+        "First say one short, natural sentence to her in your reply text, then you MUST call this tool exactly once: " +
+        "accept=true to pick up (your sentence becomes the first thing you say on the call), " +
+        "accept=false to decline (your sentence is left for her after she sees the call was declined). " +
+        "Do not mention this tool or the decision process in your sentence.",
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                putJsonObject("accept") {
+                    put("type", "boolean")
+                    put("description", "True to answer the call, false to decline it.")
+                }
+            },
+            required = listOf("accept")
+        )
+    },
+    execute = { args ->
+        val accept = args.jsonObject["accept"]?.jsonPrimitive?.booleanOrNull
+            ?: error("answer_voice_call requires boolean accept")
+        onDecision(accept)
+        listOf(
+            UIMessagePart.Text(
+                buildJsonObject {
+                    put("success", true)
+                    put("accept", accept)
+                }.toString()
+            )
+        )
+    }
+)
 
 /**
  * AI 主动挂断语音/视频通话的系统工具

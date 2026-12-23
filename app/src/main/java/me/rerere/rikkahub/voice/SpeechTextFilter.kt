@@ -1,6 +1,18 @@
 package me.rerere.rikkahub.voice
 
 /**
+ * 通话字幕显示过滤：与朗读共用同一套规则，只显示正文。
+ * 原文不改，仍保留在同窗口上下文、记忆库和通话记录里。
+ * 流式回复尚未闭合 thinking/代码块时，feed 会扣住或丢弃该段，不会先露出来。
+ */
+fun cleanCallDisplayText(text: String): String {
+    val filter = SpeechTextFilter()
+    return (filter.feed(text) + filter.flush())
+        .replace(Regex("\n{3,}"), "\n\n")
+        .trim()
+}
+
+/**
  * 通话 TTS 朗读前过滤：markdown 语法全部剥离，只留纯正文。
  *
  * Eli 的 thinking 常用 markdown 代码块（```thinking ... ```）写在正文 Text 里，

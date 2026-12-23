@@ -30,12 +30,22 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -58,6 +68,7 @@ import me.rerere.rikkahub.ui.components.ui.permission.PermissionCamera
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionRecordAudio
 import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
+import me.rerere.rikkahub.voice.cleanCallDisplayText
 import kotlin.uuid.Uuid
 
 // 等待接听页：深色雪夜底；通话中：纯黑底（参考图）
@@ -392,8 +403,26 @@ fun VoiceCallPage(
                     if (cameraPermission.allRequiredPermissionsGranted) {
                         CameraPreview(
                             isFrontCamera = uiState.isFrontCamera,
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier.fillMaxSize(),
+                            // 预览同会话抽帧给服务，他看到的就是这个画面
+                            onFrame = { jpeg -> boundService?.onPreviewFrame(jpeg) }
                         )
+                        // 前后摄像头翻转
+                        Surface(
+                            onClick = { boundService?.switchCamera() },
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.45f),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                "翻转",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
                     } else {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
@@ -409,11 +438,27 @@ fun VoiceCallPage(
                     }
                 }
                 Text(
-                    text = if (uiState.videoMode == VideoMode.Companion) "陪伴模式" else "视频通话",
+                    text = when {
+                        // 本地路径没配视觉模型：只有预览，他看不到，别让她以为他能看
+                        !uiState.visionConfigured ->
+                            "未配置视觉模型，他看不到画面（设置里配视觉模型）"
+                        uiState.videoMode == VideoMode.Companion -> "陪伴模式 · 他能看到画面"
+                        else -> "视频通话 · 他能看到画面"
+                    },
                     color = ColorTextSecondary,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(top = 4.dp)
                 )
+                if (uiState.lastFrameDescription.isNotBlank()) {
+                    Text(
+                        text = "他看到：" + uiState.lastFrameDescription,
+                        color = ColorTextDim,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp, start = 16.dp, end = 16.dp)
+                    )
+                }
             } else {
                 CallAvatar(
                     name = assistantName.ifBlank { "Eli" },
@@ -436,15 +481,23 @@ fun VoiceCallPage(
 
             Spacer(Modifier.height(8.dp))
 
+            // 他的 thinking/markdown/代码过滤后为空时整行不占位，只显示正文
+            val visibleDialogue = remember(uiState.dialogue) {
+                uiState.dialogue.filter { dialogueDisplayText(it).isNotBlank() }
+            }
+            val assistantDisplayText = remember(uiState.assistantText) {
+                dialogueDisplayText(DialogueLine("assistant", uiState.assistantText))
+            }
+
             // 对话列表：只有本来就在底部附近时才自动滚到底，
             // 她翻上去看旧字幕时新一句不把她拽回去
             // （旧写法用 isScrollInProgress 标记，自动滚动本身也会触发它）
-            LaunchedEffect(uiState.dialogue.size) {
-                if (uiState.dialogue.isNotEmpty()) {
+            LaunchedEffect(visibleDialogue.size, assistantDisplayText) {
+                if (visibleDialogue.isNotEmpty()) {
                     val info = dialogueListState.layoutInfo
                     val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
                     if (info.totalItemsCount == 0 || lastVisible >= info.totalItemsCount - 2) {
-                        dialogueListState.animateScrollToItem(uiState.dialogue.size - 1)
+                        dialogueListState.animateScrollToItem(visibleDialogue.size - 1)
                     }
                 }
             }
@@ -458,8 +511,8 @@ fun VoiceCallPage(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(vertical = 8.dp)
             ) {
-                items(uiState.dialogue) { line -> 
-                    DialogueBubble(line) 
+                items(visibleDialogue) { line ->
+                    DialogueBubble(line)
                 }
                 
                 if (uiState.userTranscript.isNotBlank() && 
@@ -471,8 +524,8 @@ fun VoiceCallPage(
                     }
                 }
                 
-                if (uiState.assistantText.isNotBlank() &&
-                    (uiState.status == VoiceCallStatus.Processing || 
+                if (assistantDisplayText.isNotBlank() &&
+                    (uiState.status == VoiceCallStatus.Processing ||
                      uiState.status == VoiceCallStatus.Speaking)
                 ) {
                     item {
@@ -643,7 +696,8 @@ fun VoiceCallPage(
 @Composable
 private fun CameraPreview(
     isFrontCamera: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onFrame: (ByteArray) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -653,12 +707,17 @@ private fun CameraPreview(
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
     }
+    // 回调会随重组换新，分析器里读最新的一份，免得重新绑定摄像头
+    val currentOnFrame by rememberUpdatedState(onFrame)
 
-    // 只在前后摄像头切换时重新绑定；旧写法在 AndroidView update 里
-    // 每次重组都 unbindAll+bind，字幕一刷新预览就闪、还可能抢服务取帧的相机
+    // 预览和抽帧同一个 CameraX 会话一起绑：之前预览占着摄像头、
+    // 服务再用 Camera2 单独拍照取帧，互相抢、帧基本取不到，他看不到画面。
+    // 只在前后摄像头切换时重新绑定。
     DisposableEffect(isFrontCamera, lifecycleOwner) {
         var disposed = false
-        var boundPreview: Preview? = null
+        var boundUseCases: List<androidx.camera.core.UseCase> = emptyList()
+        val analysisExecutor = Executors.newSingleThreadExecutor()
+        var lastFrameAtMs = 0L
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener({
             if (disposed) return@addListener
@@ -667,34 +726,132 @@ private fun CameraPreview(
             val preview = Preview.Builder().build().also {
                 it.surfaceProvider = previewView.surfaceProvider
             }
+            val analysis = ImageAnalysis.Builder()
+                .setTargetResolution(android.util.Size(1280, 720))
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { useCase ->
+                    useCase.setAnalyzer(analysisExecutor) { image ->
+                        try {
+                            val now = System.currentTimeMillis()
+                            // 抽帧节流：服务 3 秒取一帧，推太勤只费电
+                            if (now - lastFrameAtMs >= 500) {
+                                lastFrameAtMs = now
+                                imageProxyToJpeg(image)?.let { currentOnFrame(it) }
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            image.close()
+                        }
+                    }
+                }
             val cameraSelector = if (isFrontCamera) {
                 CameraSelector.DEFAULT_FRONT_CAMERA
             } else {
                 CameraSelector.DEFAULT_BACK_CAMERA
             }
             runCatching {
-                cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview)
-                boundPreview = preview
+                cameraProvider.bindToLifecycle(
+                    lifecycleOwner, cameraSelector, preview, analysis
+                )
+                boundUseCases = listOf(preview, analysis)
+            }.onFailure {
+                // 个别机型不支持预览+分析双绑：退回只预览，取帧走服务拍照回退
+                runCatching {
+                    cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview)
+                    boundUseCases = listOf(preview)
+                }
             }
         }, ContextCompat.getMainExecutor(context))
         onDispose {
             disposed = true
-            val preview = boundPreview
-            if (preview != null) {
+            if (boundUseCases.isNotEmpty()) {
                 runCatching {
-                    ProcessCameraProvider.getInstance(context).get().unbind(preview)
+                    ProcessCameraProvider.getInstance(context).get()
+                        .unbind(*boundUseCases.toTypedArray())
                 }
             }
+            analysisExecutor.shutdown()
         }
     }
 
     AndroidView(factory = { previewView }, modifier = modifier)
 }
 
+/** ImageAnalysis 的 YUV 帧转 JPEG：缩到长边 720、按传感器方向转正，够视觉模型看。 */
+private fun imageProxyToJpeg(image: ImageProxy): ByteArray? {
+    if (image.format != ImageFormat.YUV_420_888) return null
+    val yPlane = image.planes[0]
+    val uPlane = image.planes[1]
+    val vPlane = image.planes[2]
+    val ySize = yPlane.buffer.remaining()
+    val uSize = uPlane.buffer.remaining()
+    val vSize = vPlane.buffer.remaining()
+    val nv21 = ByteArray(ySize + uSize + vSize)
+    yPlane.buffer.get(nv21, 0, ySize)
+    // NV21 是 VU 交错；平面带 rowStride/pixelStride 时逐行拷，避免花屏
+    val chromaWidth = image.width / 2
+    val chromaHeight = image.height / 2
+    var offset = ySize
+    for (row in 0 until chromaHeight) {
+        for (col in 0 until chromaWidth) {
+            val vIndex = row * vPlane.rowStride + col * vPlane.pixelStride
+            val uIndex = row * uPlane.rowStride + col * uPlane.pixelStride
+            if (vIndex >= vSize || uIndex >= uSize) break
+            nv21[offset++] = vPlane.buffer.get(vIndex)
+            nv21[offset++] = uPlane.buffer.get(uIndex)
+        }
+    }
+    // Y 平面同样可能带 rowStride：上面整段拷在 stride>width 时会错位，
+    // 这种机型直接放弃这一帧，服务拍照回退兜底
+    if (yPlane.rowStride != image.width) return null
+    val yuv = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+    val out = ByteArrayOutputStream()
+    if (!yuv.compressToJpeg(Rect(0, 0, image.width, image.height), 80, out)) return null
+    var jpeg = out.toByteArray()
+    val rotation = image.imageInfo.rotationDegrees
+    val longSide = maxOf(image.width, image.height)
+    if (rotation != 0 || longSide > 720) {
+        val bitmap = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            ?: return jpeg
+        val scale = if (longSide > 720) 720f / longSide else 1f
+        val matrix = Matrix().apply {
+            postRotate(rotation.toFloat())
+            postScale(scale, scale)
+        }
+        val transformed = Bitmap.createBitmap(
+            bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
+        )
+        val scaledOut = ByteArrayOutputStream()
+        transformed.compress(Bitmap.CompressFormat.JPEG, 75, scaledOut)
+        jpeg = scaledOut.toByteArray()
+        if (transformed !== bitmap) transformed.recycle()
+        bitmap.recycle()
+    }
+    return jpeg
+}
+
+/**
+ * 通话界面只显示正文：他的 markdown/thinking/代码全部过滤；
+ * 她自己说/打的字原样显示。原文仍在上下文与通话记录中，不在这里改动。
+ */
+private fun dialogueDisplayText(line: DialogueLine): String {
+    val withoutMonologue = line.text
+        .removePrefix("[独白]")
+        .removePrefix("【独白】")
+    return if (line.speaker == "user") {
+        withoutMonologue.trim()
+    } else {
+        cleanCallDisplayText(withoutMonologue)
+    }
+}
+
 @Composable
 private fun DialogueBubble(line: DialogueLine) {
     // 字幕式纯文本（参考图）：他的话白色大字靠左，她的话灰字靠右，无气泡
     val isUser = line.speaker == "user"
+    val displayText = remember(line.speaker, line.text) { dialogueDisplayText(line) }
+    if (displayText.isBlank()) return
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
@@ -708,10 +865,7 @@ private fun DialogueBubble(line: DialogueLine) {
             )
         }
         Text(
-            text = line.text
-                .removePrefix("[独白]")
-                .removePrefix("【独白】")
-                .trim(),
+            text = displayText,
             color = when {
                 line.isMonologue -> ColorMonologue
                 isUser -> ColorTextSecondary

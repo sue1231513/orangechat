@@ -63,6 +63,20 @@ class SpeechTextFilterTest {
     }
 
     @Test
+    fun callDisplayShowsOnlyBody() {
+        assertEquals(
+            "宝宝，我在。\n\n想你",
+            cleanCallDisplayText("```thinking\n她在等我\n```\n**宝宝**，`code`我在。\n\n\n# 想你")
+        )
+    }
+
+    @Test
+    fun callDisplayHidesUnclosedThinkingWhileStreaming() {
+        assertEquals("", cleanCallDisplayText("```thinking\n还没想完"))
+        assertEquals("", cleanCallDisplayText("<thinking>还没想完"))
+    }
+
+    @Test
     fun fenceSplitAcrossChunks() {
         val f = SpeechTextFilter()
         val out = f.feed("``") + f.feed("`thinking\n秘密\n``") + f.feed("`\n正文")

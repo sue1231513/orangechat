@@ -42,6 +42,8 @@ data class VoiceCallUiState(
     val videoMode: VideoMode = VideoMode.Off,
     val isFrontCamera: Boolean = true,
     val lastFrameDescription: String = "",
+    // 视觉模型链是否已配置（本地路径）；没配时只有预览，他看不到画面
+    val visionConfigured: Boolean = false,
 ) {
     val isActive: Boolean
         get() = status != VoiceCallStatus.Idle

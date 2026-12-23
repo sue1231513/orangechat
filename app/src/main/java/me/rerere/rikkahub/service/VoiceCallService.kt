@@ -83,6 +83,13 @@ class VoiceCallService : Service(), KoinComponent {
     private var lastTypedAtMs = 0L
     private var customTtsState: CustomTtsState? = null
     private var visionChain: VisionChain? = null
+    // 预览同会话推来的最新帧（CameraX Preview+ImageAnalysis 一起绑，
+    // 取帧不再和预览抢摄像头）；没有新鲜帧时回退 CameraService 拍照
+    @Volatile private var latestPreviewFrame: ByteArray? = null
+    @Volatile private var latestPreviewFrameAtMs = 0L
+    // 待带入通话上下文的画面观察/陪伴事件（Eli 忙时先攒着，空闲再触发）
+    private var pendingVisionNote: String? = null
+    private var lastVisionTriggerAtMs = 0L
     
     // ========== 对话管理 ==========
     private lateinit var conversationId: Uuid
@@ -264,6 +271,7 @@ class VoiceCallService : Service(), KoinComponent {
         
         if (this.usePaiVoice) {
             // PaiVoice：ASR/回复/TTS/视觉都在服务端，本地只推 PCM 和帧
+            _uiState.update { it.copy(visionConfigured = true) }
             initPaiVoiceClient()
         } else {
             // 初始化语音管理器
@@ -352,7 +360,11 @@ class VoiceCallService : Service(), KoinComponent {
         restoreAudioMode()
         
         // 清理视觉链
+        visionChain?.release()
         visionChain = null
+        latestPreviewFrame = null
+        latestPreviewFrameAtMs = 0L
+        pendingVisionNote = null
         
         // 清理状态
         _activeConversationId.value = null
@@ -380,6 +392,28 @@ class VoiceCallService : Service(), KoinComponent {
             if (callRecordId != decisionCallId || conversationId != decisionConversationId) return@launch
             if (_uiState.value.status != VoiceCallStatus.Calling) return@launch
             if (decision == null || decision.accept) {
+                // 他先说的那句存回同一窗口（VoiceCall 标记：聊天框隐藏、原文进记忆），
+                // 接通后通话监控会把它显示为字幕并朗读，是通话第一句。
+                val greeting = decision?.message.orEmpty()
+                if (greeting.isNotBlank()) {
+                    chatService.appendVoiceCallMessages(
+                        decisionConversationId,
+                        listOf(
+                            UIMessage(
+                                role = MessageRole.ASSISTANT,
+                                parts = listOf(UIMessagePart.Text(greeting)),
+                                annotations = listOf(
+                                    UIMessageAnnotation.VoiceCall(decisionCallId ?: "")
+                                ),
+                            )
+                        ),
+                    )
+                    if (usePaiVoice) {
+                        // PaiVoice 后端生成不走本地监控，字幕先显示这句
+                        dialogueLines.add(DialogueLine(speaker = "assistant", text = greeting))
+                        updateDialogueUI()
+                    }
+                }
                 acceptCall()
             } else {
                 declineByAi(decision.message)
@@ -395,16 +429,31 @@ class VoiceCallService : Service(), KoinComponent {
         }
         if (!summaryAppended) {
             summaryAppended = true
-            chatService.appendVoiceCallSummary(
-                conversationId = conversationId,
-                text = (if (callVideo) "视频通话" else "语音通话") + " 对方已拒绝",
-                video = callVideo,
-                incoming = false,
-                endedBy = "assistant",
-            )
-            chatService.addProactiveMessage(
+            // 通话条和留言一次按顺序写入：先显示「对方已拒绝」，再显示他留的话，
+            // 不让两个异步追加抢顺序。留言原文进上下文和记忆钩子。
+            chatService.appendVoiceCallMessages(
                 conversationId,
-                UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text(text)))
+                listOf(
+                    UIMessage(
+                        role = MessageRole.SYSTEM,
+                        parts = listOf(
+                            UIMessagePart.Text(
+                                (if (callVideo) "视频通话" else "语音通话") + " 对方已拒绝"
+                            )
+                        ),
+                        annotations = listOf(
+                            UIMessageAnnotation.VoiceCallSummary(
+                                video = callVideo,
+                                incoming = false,
+                                endedBy = "assistant",
+                            )
+                        ),
+                    ),
+                    UIMessage(
+                        role = MessageRole.ASSISTANT,
+                        parts = listOf(UIMessagePart.Text(text)),
+                    ),
+                ),
             )
         }
     }
@@ -426,7 +475,6 @@ class VoiceCallService : Service(), KoinComponent {
 
         _uiState.update { it.copy(status = VoiceCallStatus.Listening) }
 
-        if (!usePaiVoice) startConversationMonitor()
         startCallTimer()
         // 通话悬浮球：接通就挂上（通话页上自动藏，切去别处露出来），挂断消失
         CallFloatingBubbleService.show(this, conversationId.toString(), callStartTime)
@@ -445,8 +493,14 @@ class VoiceCallService : Service(), KoinComponent {
         if (usePaiVoice) {
             startPaiVoiceClient()
         } else {
+            val acceptedCallId = callRecordId
             serviceScope.launch {
                 voiceManager?.startCall()
+                // 语音管理器启动后再监控回复：她拨来时他先说的那句已存进窗口，
+                // 监控一开始就会显示并朗读；太早监控会因管理器未 active 把第一句吞掉。
+                if (callRecordId == acceptedCallId && _uiState.value.isConnected) {
+                    startConversationMonitor()
+                }
             }
         }
         
@@ -597,6 +651,7 @@ class VoiceCallService : Service(), KoinComponent {
         }
         
         _uiState.update { it.copy(videoMode = next) }
+        if (next != VideoMode.Off) callVideo = true
 
         if (usePaiVoice) {
             // PaiVoice 协议：video 开关 + video_mode，帧走 frame 消息（见 startPaiVoiceFrameLoop）
@@ -611,11 +666,30 @@ class VoiceCallService : Service(), KoinComponent {
         } else if (next == VideoMode.Off) {
             cameraJob?.cancel()
             cameraJob = null
-        } else if (cameraJob == null) {
+            pendingVisionNote = null
+        } else if (visionChain == null) {
+            // 语音通话中途开摄像头：视觉链还没建，补建（内部会 startCameraCapture）
+            initVisionChain()
+        } else if (cameraJob == null || cameraJob?.isActive != true) {
             startCameraCapture()
         }
         
         Log.d(TAG, "视频模式切换: $current -> $next")
+    }
+
+    /** 前后摄像头翻转：预览和取帧共用 isFrontCamera，不再各拍各的。 */
+    fun switchCamera() {
+        _uiState.update { it.copy(isFrontCamera = !it.isFrontCamera) }
+        // 旧帧是另一个摄像头拍的，作废，免得他看到翻转前的画面
+        latestPreviewFrame = null
+        latestPreviewFrameAtMs = 0L
+    }
+
+    /** 通话页预览同会话 ImageAnalysis 推来的帧（已缩到适合视觉模型的尺寸）。 */
+    fun onPreviewFrame(jpeg: ByteArray) {
+        if (!_uiState.value.isVideoOn) return
+        latestPreviewFrame = jpeg
+        latestPreviewFrameAtMs = System.currentTimeMillis()
     }
     
     // ========== 初始化模块 ==========
@@ -671,10 +745,88 @@ class VoiceCallService : Service(), KoinComponent {
     }
     
     private fun initVisionChain() {
-        visionChain = VisionChain()
-        
+        val chain = VisionChain()
+        // 按 VisionChain 源码设计：视觉模型降级链来自设置页「视觉模型配置」
+        // （vision_config/backends，和 SettingVisionPage 同一份存储），
+        // 之前从没加载过，backends 一直为空、他什么都看不到。
+        chain.backends = loadVisionBackends()
+        chain.listener = object : VisionChain.Listener {
+            override fun onObservation(description: String) {
+                handleVisionNote("你刚从画面里看到：$description", description)
+            }
+
+            override fun onCompanionEvent(kind: String, text: String) {
+                handleVisionNote("陪伴模式画面事件：$text", text)
+            }
+        }
+        visionChain = chain
+        _uiState.update { it.copy(visionConfigured = chain.isEnabled) }
+        dbg("VISION", "backends=" + chain.backends.size + " enabled=" + chain.isEnabled)
+        if (!chain.isEnabled) {
+            Log.w(TAG, "未配置视觉模型，视频只有预览，他看不到画面")
+        }
         startCameraCapture()
     }
+
+    private fun loadVisionBackends(): List<VisionChain.VisionBackend> {
+        val prefs = getSharedPreferences("vision_config", MODE_PRIVATE)
+        val json = prefs.getString("backends", null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(json)
+            buildList {
+                for (i in 0 until array.length()) {
+                    val obj = array.getJSONObject(i)
+                    if (!obj.optBoolean("enabled", true)) continue
+                    val backend = VisionChain.VisionBackend(
+                        name = obj.optString("name"),
+                        baseUrl = obj.optString("baseUrl").trim().trimEnd('/'),
+                        apiKey = obj.optString("apiKey").trim(),
+                        model = obj.optString("model").trim(),
+                    )
+                    // 占位配置（没填 Key/地址/模型）不算配好
+                    if (backend.baseUrl.isNotBlank() && backend.apiKey.isNotBlank() &&
+                        backend.model.isNotBlank()
+                    ) add(backend)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * 画面观察/陪伴事件进通话上下文：只进系统层、不补 user 触发消息
+     * （不让他以为是她说的），他可自然开口也可回「·」不说话。
+     * 忙时（在想/在说/有排队输入）先攒着，采集循环里空闲了再带。
+     */
+    private fun handleVisionNote(note: String, displayText: String) {
+        // listener 可能在 VisionChain 的 IO 线程回调，统一切回服务主线程串行处理
+        serviceScope.launch {
+            _uiState.update { it.copy(lastFrameDescription = displayText) }
+            pendingVisionNote = note
+            dbg("VISION", note.take(80))
+            maybeTriggerVisionReply()
+        }
+    }
+
+    private fun maybeTriggerVisionReply() {
+        val note = pendingVisionNote ?: return
+        if (!callAnswered || !isInCall() || usePaiVoice) return
+        if (_uiState.value.status != VoiceCallStatus.Listening) return
+        if (pendingQueue.isNotEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now - lastVisionTriggerAtMs < 15_000) return
+        pendingVisionNote = null
+        lastVisionTriggerAtMs = now
+        generation++
+        ttsSentLength = 0
+        lastAssistantText = ""
+        chatService.triggerVoiceCallContextReply(
+            conversationId = conversationId,
+            contextNote = note,
+            callId = callRecordId ?: "",
+            videoObservation = true,
+        )
+    }
+
 
     // ========== PaiVoice 后端 ==========
 
@@ -882,7 +1034,12 @@ class VoiceCallService : Service(), KoinComponent {
         applyCallAudioRoute()
         paiVoiceClient?.setMuted(isMuted)
         paiVoiceClient?.start(initialVideo = _uiState.value.isVideoOn)
-        if (_uiState.value.isVideoOn) startPaiVoiceFrameLoop()
+        if (_uiState.value.isVideoOn) {
+            paiVoiceClient?.setVideoMode(
+                companion = _uiState.value.videoMode == VideoMode.Companion
+            )
+            startPaiVoiceFrameLoop()
+        }
     }
 
     /**
@@ -1055,43 +1212,59 @@ class VoiceCallService : Service(), KoinComponent {
     
     private fun startCameraCapture() {
         if (_uiState.value.videoMode == VideoMode.Off) return
-        
+
         cameraJob?.cancel()
         cameraJob = serviceScope.launch {
-            while (isActive) {
-                try {
-                    val jpeg = captureCurrentFrame()
-                    if (jpeg != null) {
-                        // 检测画面是否变化
-                        if (visionChain?.changed(jpeg) == true) {
-                            // 陪伴模式评估
-                            val assessment = visionChain?.assess(jpeg)
-                            if (assessment != null) {
-                                val notification = visionChain?.companionStateMachine(assessment)
-                                if (notification != null) {
-                                    // 注入系统消息
-                                    injectSystemMessage(notification)
+            while (isActive && _uiState.value.videoMode != VideoMode.Off) {
+                // 响铃还没接通不采集：接通了才让他看画面
+                if (callAnswered) {
+                    try {
+                        val jpeg = captureCurrentFrame()
+                        val chain = visionChain
+                        if (jpeg != null && chain != null && chain.isEnabled) {
+                            when (_uiState.value.videoMode) {
+                                // 实时：画面变了且过了最小间隔才描述（VisionChain.shouldDescribe
+                                // 内部做变化检测+节流），描述经 listener 进通话上下文
+                                VideoMode.Live -> {
+                                    if (chain.shouldDescribe(jpeg)) {
+                                        chain.describe(jpeg)?.let { desc ->
+                                            chain.listener?.onObservation(desc)
+                                        }
+                                    }
                                 }
+                                // 陪伴：按源码走 processCompanionFrame 状态机
+                                // （离开/回来/手势/久坐），事件经 listener 进上下文
+                                VideoMode.Companion -> chain.processCompanionFrame(jpeg)
+                                VideoMode.Off -> Unit
                             }
                         }
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        Log.e(TAG, "摄像头采集失败", e)
                     }
-                } catch (e: Exception) {
-                    Log.e(TAG, "摄像头采集失败", e)
+                    // 忙时攒下的画面观察，空闲了补带
+                    maybeTriggerVisionReply()
                 }
-                
                 delay(3000) // 3秒一帧
             }
         }
     }
-    
     private suspend fun captureCurrentFrame(): ByteArray? {
         if (!cameraService.hasCameraPermission()) {
             Log.w(TAG, "摄像头权限未授予")
             return null
         }
-        
-        val useFront = if (usePaiVoice) _uiState.value.isFrontCamera
-        else _uiState.value.videoMode == VideoMode.Companion
+
+        // 预览同会话推来的新鲜帧优先：预览开着时再用 Camera2 单独拍照
+        // 会抢同一个摄像头、多数机型直接失败（他看不到画面的主因之一）
+        val pushed = latestPreviewFrame
+        if (pushed != null &&
+            System.currentTimeMillis() - latestPreviewFrameAtMs < 2_000
+        ) {
+            return pushed
+        }
+
+        val useFront = _uiState.value.isFrontCamera
         
         return try {
             val result = cameraService.capturePhoto(
@@ -1109,19 +1282,6 @@ class VoiceCallService : Service(), KoinComponent {
             Log.e(TAG, "拍照异常", e)
             null
         }
-    }
-    
-    private suspend fun injectSystemMessage(text: String) {
-        // 系统消息注入上下文，不触发AI回复
-        val dialogue = DialogueLine(
-            speaker = "system",
-            text = text,
-            timestamp = System.currentTimeMillis()
-        )
-        dialogueLines.add(dialogue)
-        updateDialogueUI()
-        
-        Log.d(TAG, "系统消息: $text")
     }
     
     // ========== 来电监控 ==========
