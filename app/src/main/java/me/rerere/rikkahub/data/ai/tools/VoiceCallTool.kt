@@ -59,9 +59,17 @@ fun createAnswerVoiceCallTool(onDecision: (Boolean) -> Unit): Tool = Tool(
  * 可以在思考链里决定调用这个工具突然挂断，
  * 用户看到的只是 "对方已挂断" + 聊天框追加的话
  */
-fun createEndVoiceCallTool(context: Context): Tool = Tool(
+fun createEndVoiceCallTool(context: Context, conversationId: String): Tool = Tool(
     name = "end_voice_call",
-    description = "End the current voice/video call. Use this when you want to hang up the call — for example when you're upset, don't want to talk anymore, or think the conversation should end. The user will see 'The other party hung up' on their screen. After hanging up, your next text reply will appear in the chat as a follow-up message.",
+    description = "Hang up the current voice/video call yourself (主动挂断). " +
+        "You already have request_voice_call to call her proactively; this is the matching hang-up tool. " +
+        "Use it whenever you want to end the call — upset, don't want to talk anymore, " +
+        "the conversation should end, or you called and want to cancel while it is still ringing. " +
+        "First say one short natural goodbye/explanation in your reply text, then you MUST call this tool: " +
+        "only saying '我挂了' in text does NOT hang up. " +
+        "After you call it the call ends immediately, she sees '对方已挂断', " +
+        "and the system will tell you '你已挂断' and let you leave a follow-up message in chat, " +
+        "so you will know you were the one who hung up.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -78,11 +86,12 @@ fun createEndVoiceCallTool(context: Context): Tool = Tool(
         val reason = params["reason"]?.jsonPrimitive?.contentOrNull ?: "AI decided to hang up"
 
         try {
-            if (VoiceCallService.activeConversationId.value == null) {
+            // 绑窗口：别的窗口的生成不能挂掉这通电话
+            if (VoiceCallService.activeConversationId.value != conversationId) {
                 return@Tool listOf(UIMessagePart.Text(
                     buildJsonObject {
                         put("success", false)
-                        put("error", "No active voice call to end")
+                        put("error", "No active voice call in this conversation to end")
                     }.toString()
                 ))
             }

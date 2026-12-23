@@ -20,6 +20,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -69,6 +70,7 @@ import me.rerere.ai.ui.finishPendingTools
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.ai.ui.isVoiceCallHidden
+import me.rerere.ai.ui.isVoiceCallMessage
 import me.rerere.ai.ui.voiceCallSummary
 import me.rerere.ai.ui.voiceCallSummaryContextText
 import me.rerere.ai.ui.withVoiceCallContextMarker
@@ -189,6 +191,10 @@ class ChatService(
 
     // 统一会话管理
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
+
+    // 一分钟没回话查岗计时器（每窗口一个）：消息动向已取消推送，
+    // 改成他回复后她一分钟没回话，自动触发他调 realtime_query 查岗。
+    private val idleCheckJobs = ConcurrentHashMap<Uuid, Job>()
     private val _sessionsVersion = MutableStateFlow(0L)
 
     // 错误状态
@@ -438,8 +444,22 @@ class ChatService(
         // 通话消息带 VoiceCall 标记：原文进同一窗口/记忆/工具链，聊天框隐藏
         annotations: List<UIMessageAnnotation> = emptyList(),
     ) {
+        // 通话中从聊天框打字/QQ微信进来：也是通话期间的话，自动带通话标识
+        // （聊天框照常显示，回复带标签、通话监控朗读，进上下文有标识）
+        val annotations = annotations.ifEmpty {
+            me.rerere.rikkahub.voice.ActiveCallContext
+                .currentCallId(conversationId.toString())
+                ?.let {
+                    listOf(
+                        UIMessageAnnotation.VoiceCall(it, showInChat = true)
+                    )
+                } ?: emptyList()
+        }
         // Track last active conversation for Xinchao signal injection
         XinchaoInjector.lastActiveConversationId = conversationId
+
+        // 她回话了：一分钟查岗计时作废，等他这轮回复完再重新计时
+        idleCheckJobs.remove(conversationId)?.cancel()
 
         if (content.isEmptyInputMessage()) return
 
@@ -542,6 +562,11 @@ class ChatService(
 
                 if (answer) {
                     handleMessageComplete(conversationId, responseAnnotations = annotations)
+                    // 普通打字聊天他回复完开始计时：她一分钟没回话就触发查岗。
+                    // 通话轮次不走这里（通话里不查岗打断）。
+                    if (annotations.isEmpty()) {
+                        scheduleIdleCheck(conversationId)
+                    }
                 }
 
                 _generationDoneFlow.emit(conversationId)
@@ -704,6 +729,43 @@ class ChatService(
     data class VoiceCallAnswerDecision(val accept: Boolean, val message: String = "")
 
     /**
+     * 从一轮生成的 chunk 里提取本轮新回复正文。
+     *
+     * 历史最后一条是 ASSISTANT 时（他刚打来电话、或上一句就是他说的），
+     * handleMessageChunk 会把新回复合并进那条旧消息，chunk 条数不变，
+     * drop(input.size) 就什么都取不到——接通后他明明生成了回复，
+     * 通话界面和聊天框却都没有（问候被吞的根源）。这里按旧正文
+     * 前缀取新增后缀；条数变多时照旧取新增消息。通话上下文标识
+     * 模型模仿写出来时一并去掉，绝不进字幕/朗读/聊天框。
+     */
+    private fun extractNewAssistantText(
+        input: List<UIMessage>,
+        chunkMessages: List<UIMessage>,
+    ): String {
+        fun textOf(messages: List<UIMessage>): String = messages
+            .filter { it.role == MessageRole.ASSISTANT }
+            .flatMap { it.parts }
+            .filterIsInstance<UIMessagePart.Text>()
+            .joinToString("") { it.text }
+        val raw = when {
+            chunkMessages.size > input.size -> textOf(chunkMessages.drop(input.size))
+            input.lastOrNull()?.role == MessageRole.ASSISTANT &&
+                chunkMessages.lastOrNull()?.role == MessageRole.ASSISTANT -> {
+                val baseline = textOf(listOf(input.last()))
+                val current = textOf(listOf(chunkMessages.last()))
+                when {
+                    baseline.isBlank() -> current
+                    current.startsWith(baseline) -> current.removePrefix(baseline)
+                    current == baseline -> ""
+                    else -> current
+                }
+            }
+            else -> ""
+        }
+        return me.rerere.rikkahub.voice.stripVoiceCallMarkers(raw).trim()
+    }
+
+    /**
      * 楠楠突然打来电话：触发他一次真实回复，连接当前窗口上下文。
      * 他先自然说一句话，再调用 answer_voice_call 工具发出接/拒信号；
      * 后台只认工具信号，不靠解析文字猜。接通时这句话是通话第一句，
@@ -722,7 +784,8 @@ class ChatService(
             val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
                 ?: return VoiceCallAnswerDecision(true)
             // 完整连接当前窗口上下文（GenerationHandler 按助手上下文长度截取），
-            // 只剥 Reasoning 避免签名问题；心潮/实时注入也照常带入这一轮。
+            // 只剥 Reasoning 避免签名问题；心潮信号照常带入这一轮。
+            // 消息动向已取消推送，不再往任何一轮塞动向。
             // 决策轮只带最近 40 条：全历史+外置记忆召回太慢，响铃 25 秒超时
             // 就会默认接听且没话说（拒绝不了/接通没声的根源之一）。
             val history = conversation.currentMessages.takeLast(40)
@@ -731,7 +794,6 @@ class ChatService(
                 .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
             val event = buildString {
                 append(XinchaoInjector.consumePendingSignals())
-                append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock(advanceWatermark = false))
                 appendLine()
                 append(
                     "[来电 · 后台静默带入，她看不见这一段] 现在是 $now。" +
@@ -744,7 +806,7 @@ class ChatService(
                 )
             }
             // 事件走 extraSystemPrompt 进顶层系统层：尾部 SYSTEM 中转常丢，
-            // 他就不知道来电/动向（灰字条同理已改顶层）。
+            // 他就不知道来电（灰字条同理已改顶层）。
             val messages = history
             var toolDecision: Boolean? = null
             var replyText = ""
@@ -790,12 +852,7 @@ class ChatService(
                 extraSystemPrompt = event,
             ).collect { chunk ->
                 if (chunk is GenerationChunk.Messages) {
-                    replyText = chunk.messages.drop(messages.size)
-                        .filter { it.role == MessageRole.ASSISTANT }
-                        .flatMap { it.parts }
-                        .filterIsInstance<UIMessagePart.Text>()
-                        .joinToString("") { it.text }
-                        .trim()
+                    replyText = extractNewAssistantText(messages, chunk.messages)
                 }
             }
 
@@ -825,10 +882,190 @@ class ChatService(
         launchWithConversationReference(conversationId) {
             try {
                 appendProactiveAiMessageUnderLock(conversationId, aiMessage)
+                // 他主动说话后她一分钟没回，同样查岗
+                scheduleIdleCheck(conversationId)
             } catch (e: Exception) {
                 Log.e(TAG, "addProactiveMessage failed, conversationId=$conversationId", e)
             }
         }
+    }
+
+    /**
+     * 一分钟没回话查岗：消息动向已取消推送，不再往每一轮塞动向；
+     * 改成他回复后她一分钟内没回话，自动触发一轮生成，让他先调用
+     * realtime_query 工具查她这段时间在干什么，再自然地在聊天里说话。
+     * 只触发一次：查岗回复本身不再重新计时，她下次回话、他再回复后
+     * 才重新武装，免得她不在时每分钟刷一条。进程被杀计时就没了，
+     * 这是进程内计时，不做闹钟保活。
+     */
+    fun scheduleIdleCheck(conversationId: Uuid) {
+        // 只有真正回复完成才武装：最后一条是他的、没有待审批工具、
+        // 不是通话隐藏原文（showInChat 的拒接留言/接通首句可以）
+        val last = getConversationFlow(conversationId).value
+            .currentMessages.lastOrNull() ?: return
+        if (last.role != MessageRole.ASSISTANT) return
+        if (last.parts.filterIsInstance<UIMessagePart.Tool>().any { it.isPending }) return
+        if (last.isVoiceCallHidden) return
+        val armedLastId = last.id
+        synchronized(idleCheckJobs) {
+            idleCheckJobs.remove(conversationId)?.cancel()
+            lateinit var job: Job
+            job = appScope.launch(Dispatchers.IO) {
+                delay(60_000)
+                // 条件删除：别把后来武装的新 job 从 map 里误删
+                synchronized(idleCheckJobs) {
+                    if (idleCheckJobs[conversationId] === job) {
+                        idleCheckJobs.remove(conversationId)
+                    }
+                }
+                try {
+                    triggerIdleCheck(conversationId, armedLastId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "idle check failed, conversationId=$conversationId", e)
+                }
+            }
+            idleCheckJobs[conversationId] = job
+        }
+    }
+
+    /** 删窗口时取消查岗计时，防已删对话被查岗复活。 */
+    fun cancelIdleCheck(conversationId: Uuid) {
+        synchronized(idleCheckJobs) {
+            idleCheckJobs.remove(conversationId)?.cancel()
+        }
+    }
+
+    private suspend fun triggerIdleCheck(conversationId: Uuid, armedLastId: Uuid?) {
+        // 正在通话不查岗打断；已有生成在跑也不抢
+        if (me.rerere.rikkahub.voice.ActiveCallContext
+                .isInCallFor(conversationId.toString())
+        ) return
+        val session = getOrCreateSession(conversationId)
+        // 占生成位：她回话时 sendMessage 取消 session job 能真取消查岗，
+        // 主动/心潮也不会与查岗并发生成双发
+        val myJob = currentCoroutineContext()[Job] ?: return
+        if (!session.tryClaimGeneration(myJob)) return
+        val settings = settingsStore.settingsFlow.first()
+        // 窗口已删就不查岗，不回退旧状态把已删对话复活
+        val conversation = conversationRepo.getConversationById(conversationId)
+            ?: return
+        val messages = conversation.currentMessages
+        val last = messages.lastOrNull() ?: return
+        // 她已经回话、或最后一条已经换了：这一轮查岗作废
+        if (last.role != MessageRole.ASSISTANT) return
+        if (armedLastId != null && last.id != armedLastId) return
+        // 通话隐藏原文结尾不查岗（挂断回复/拒接留言聊天框可见，照常可以）
+        if (last.isVoiceCallHidden) return
+        // 有待审批工具时不插队查岗
+        if (last.parts.filterIsInstance<UIMessagePart.Tool>().any { it.isPending }) return
+        val assistant = settings.getAssistantById(conversation.assistantId)
+            ?: settings.getCurrentAssistant()
+        val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+            ?: return
+        val history = messages.takeLast(40)
+            .map { m -> m.copy(parts = m.parts.filterNot { it is UIMessagePart.Reasoning }) }
+        val nodeCountBefore = conversation.messageNodes.size
+        val event = "[查岗触发 · 后台静默带入，她看不见这一段] " +
+            "她已经一分钟没回你的话了。消息动向不再推送给你，你现在不知道她在干什么。" +
+            "先调用 realtime_query 工具查她这段时间在干什么（since_minutes 填 10，" +
+            "查最近十分钟就够），不要凭空猜，也不要先说话、不要只回文字不调工具。" +
+            "查完结合你们刚才聊的上下文，在当前聊天窗口自然地发一两句短话找她：" +
+            "心里有数即可，不要逐条汇报查到的记录，不要说「我查了你的记录/工具/后台触发」，" +
+            "不要像监控汇报。查不到记录就自然地关心一句、轻轻问她在干嘛。" +
+            "这是打字聊天，禁止携带情绪标签，只说正文，不要 markdown、thinking 或代码。"
+        // 必须真调工具：没调就重试一次；两次都没调就放弃这一轮，
+        // 不让他没查就凭空说话。工具只给 realtime_query 一个，
+        // 不受「实时查询」开关影响——这是她定的查岗触发本身。
+        // 历史里已有的工具调用不算本轮真调
+        val existingToolCallIds = history.flatMap { it.parts }
+            .filterIsInstance<UIMessagePart.Tool>()
+            .map { it.toolCallId }.toSet()
+        var replyText = ""
+        var calledTool = false
+        for (attempt in 0..1) {
+            replyText = ""
+            calledTool = false
+            generationHandler.generateText(
+                settings = settings.copy(
+                    forceConfirmToolCalls = false,
+                    autoApproveAllTools = true,
+                    externalMemories = emptyList(),
+                ),
+                model = model.copy(
+                    abilities = (model.abilities + ModelAbility.TOOL).distinct()
+                ),
+                messages = history,
+                assistant = assistant.copy(
+                    allowSkipReply = false,
+                    reasoningLevel = ReasoningLevel.OFF,
+                    streamOutput = true,
+                    maxTokens = 512,
+                ),
+                memories = if (assistant.useGlobalMemory) {
+                    memoryRepository.getGlobalMemories()
+                } else {
+                    memoryRepository.getMemoriesOfAssistant(assistant.id.toString())
+                },
+                tools = listOf(localTools.realtimeQueryTool),
+                maxSteps = 4,
+                conversationId = conversationId.toString(),
+                onlyProvidedTools = true,
+                extraSystemPrompt = event,
+            ).collect { chunk ->
+                if (chunk is GenerationChunk.Messages) {
+                    replyText = extractNewAssistantText(history, chunk.messages)
+                    if (chunk.messages.flatMap { it.parts }
+                            .filterIsInstance<UIMessagePart.Tool>()
+                            .any {
+                                it.toolName == "realtime_query" &&
+                                    it.toolCallId !in existingToolCallIds &&
+                                    it.isExecuted &&
+                                    it.output.filterIsInstance<UIMessagePart.Text>()
+                                        .none { out -> out.text.contains("\"error\"") }
+                            }
+                    ) {
+                        calledTool = true
+                    }
+                }
+            }
+            if (calledTool && replyText.isNotBlank()) break
+            Log.w(TAG, "idle check: tool not called or empty, attempt=$attempt")
+        }
+        if (!calledTool) return
+        replyText = me.rerere.rikkahub.voice.stripEmotionTags(replyText)
+            .replace("\\[JUMP]".toRegex(RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (replyText.isBlank() || replyText == "·" ||
+            replyText == "[PASS]" || replyText == "[SKIP]"
+        ) return
+        // 生成期间她回话了/开始通话了：这句查岗作废，不打断她
+        val latest = conversationRepo.getConversationById(conversationId) ?: return
+        val userSentNew = latest.messageNodes.size > nodeCountBefore &&
+            latest.messageNodes.subList(nodeCountBefore, latest.messageNodes.size)
+                .any { node -> node.messages.any { it.role == MessageRole.USER } }
+        if (userSentNew) return
+        if (me.rerere.rikkahub.voice.ActiveCallContext
+                .isInCallFor(conversationId.toString())
+        ) return
+        val aiMessage = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text(replyText)),
+        )
+        appendMessagesUnderLock(conversationId, listOf(aiMessage))
+        fireMemoryHooksForVoiceCall(conversationId, listOf(aiMessage))
+        if (!isForeground.value &&
+            settings.displaySetting.enableNotificationOnMessageGeneration
+        ) {
+            val senderName = if (assistant.useAssistantAvatar) {
+                assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
+            } else {
+                model.displayName
+            }
+            sendGenerationDoneNotification(conversationId, senderName)
+        }
+        // 不重新计时：等她回话、他再回复后才武装下一次查岗
     }
 
     /**
@@ -853,7 +1090,8 @@ class ChatService(
         // 导致主生成流程后续到达的 chunk 被错误地合并进这条主动消息节点里，
         // 表现为消息分支 <2/2> 错乱、内容被覆盖。
         session.getJob()?.let { job ->
-            if (job.isActive) {
+            // 查岗自己占了生成位时不能 join 自己（死锁）
+            if (job.isActive && job != currentCoroutineContext()[Job]) {
                 Log.i(TAG, "appendProactiveAiMessageUnderLock: waiting for ongoing generation to finish, conversationId=$conversationId")
                 job.join()
             }
@@ -939,11 +1177,17 @@ class ChatService(
                         appendLine()
                         append(xinchaoContext)
                     }
-                    append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
                     // 灰字通话条直达系统层：留在历史中间当 SYSTEM 会被中转丢掉
-                    currentConversation.currentMessages
-                        .mapNotNull { it.voiceCallSummaryContextText() }
-                        .takeLast(3)
+                    // 正在通话不拼旧通话条（禁标签与当前带标签矛盾），只带最近一通
+                    if (me.rerere.rikkahub.voice.ActiveCallContext
+                            .isInCallFor(conversationId.toString())
+                    ) {
+                        emptyList()
+                    } else {
+                        currentConversation.currentMessages
+                            .mapNotNull { it.voiceCallSummaryContextText() }
+                            .takeLast(1)
+                    }
                         .forEach { summaryText ->
                             appendLine(); appendLine(); append(summaryText)
                         }
@@ -955,7 +1199,7 @@ class ChatService(
                             conversationId = conversationId.toString(),
                             hasRecentVoiceCall = currentConversation.currentMessages
                                 .takeLast(40).any {
-                                    it.isVoiceCallHidden || it.voiceCallSummaryContextText() != null
+                                    it.isVoiceCallMessage || it.voiceCallSummaryContextText() != null
                                 },
                         )
                     )
@@ -1063,7 +1307,20 @@ class ChatService(
                 if (userSentNew) { debugNotify("STOP: user sent new msg"); return@launch }
 
                 // Save ONLY the AI reply (signal never enters chat history)
-                val aiMessage = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text(replyText)))
+                // 通话中心潮触发的回复也是通话里的话：带标识，监控朗读、聊天框剥标签
+                val callId = me.rerere.rikkahub.voice.ActiveCallContext
+                    .currentCallId(conversationId.toString())
+                val aiMessage = UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(UIMessagePart.Text(
+                        me.rerere.rikkahub.voice.stripVoiceCallMarkers(replyText)
+                    )),
+                    annotations = if (callId != null) {
+                        listOf(UIMessageAnnotation.VoiceCall(callId, showInChat = true))
+                    } else {
+                        emptyList()
+                    },
+                )
                 addProactiveMessage(conversationId, aiMessage)
                 debugNotify("SUCCESS: " + replyText.take(40))
 
@@ -1101,18 +1358,18 @@ class ChatService(
 
 
     /**
-     * 通话中实时动向触发一轮通话内生成：楠楠切 app/换页面，动向只进系统层，
+     * 接通首句/视频画面触发一轮通话内生成：事件只进系统层，
      * 不补 user 触发消息（不让 Eli 以为是她说的），回复带 VoiceCall 标记
-     * 存回同一窗口（聊天框隐藏、原文进记忆钩子），通话监控会把回复念出来。
-     * 他不想开口只回「·」或 [PASS]，不显示不存记录。
-     * 调用方（VoiceCallService）保证 Eli 空闲时才触发，并做节流合并。
+     * 存回同一窗口，通话监控会把回复显示在通话界面并念出来（带情绪标签）。
+     * 画面触发他不想开口只回「·」或 [PASS]，不显示不存记录；
+     * 接通首句 mustReply 必须开口。消息动向已取消推送，不走这里。
      */
     fun triggerVoiceCallContextReply(
         conversationId: Uuid,
         contextNote: String,
         callId: String,
         // 视频画面观察（VisionChain 描述）：他本来就看得见，可以自然提画面，
-        // 不套实时动向那套「不要说我看到你」的监控腔禁令
+        // 不套监控腔禁令
         videoObservation: Boolean = false,
         // 她刚接听他打来的电话：这一轮必须由他先开口，不能回「·」沉默。
         mustReply: Boolean = false,
@@ -1132,10 +1389,7 @@ class ChatService(
                     ?: return@launch
                 // 事件只进系统层末尾；助手提示/记忆/通话状态/灰字条由
                 // GenerationHandler 统一拼顶层系统层，不在这里重复拼。
-                // 不在这里 injectionBlock()：它会推进水位吃掉落盘记录，
-                // 他这轮回「·」沉默后动向就从上下文消失。动向细节已由
-                // VoiceCallService 的 live 笔记带进 contextNote，落盘记录
-                // 留给她下一句话那轮正常注入。
+                // 消息动向已取消推送：这里只带接通/画面事件本身。
                 val eventNote = buildString {
                     if (mustReply) {
                         append("[电话刚接通 · 后台静默带入，她看不见这一段] ")
@@ -1156,11 +1410,10 @@ class ChatService(
                                 "不想开口只回一个「·」。"
                         )
                     } else {
-                        append("[通话中的实时动向 · 后台静默带入，她看不见这一段] ")
+                        append("[通话中 · 后台静默带入，她看不见这一段] ")
                         append(contextNote)
                         append(
-                            "你们正在通话，这是你本来就知道的她此刻的动向，不是她说的话，" +
-                                "她没有在等你回复。自然地心里有数即可，不要说「我看到你……」式的监控腔；" +
+                            "你们正在通话，这不是她说的话，她没有在等你回复。" +
                                 "想开口就简短自然地说，不想开口只回一个「·」。"
                         )
                     }
@@ -1202,7 +1455,12 @@ class ChatService(
                 // 必须走 GenerationHandler 的工具循环：直连 provider streamText
                 // 只流文字、从不执行工具，他在这一轮里调 end_voice_call/MCP
                 // 都不会真的发生（挂不了电话的根源之一）。
+                // 接通首句必须有回复：空回复/只回「·」时重试一次，
+                // 不让她点接听后通话界面和聊天框都等不到他的话。
+                // 画面触发允许沉默，只生成一轮。
                 var replyText = ""
+                for (attempt in 0..(if (mustReply) 1 else 0)) {
+                replyText = ""
                 generationHandler.generateText(
                     settings = settings.copy(
                         forceConfirmToolCalls = false,
@@ -1224,18 +1482,26 @@ class ChatService(
                     extraSystemPrompt = eventNote,
                 ).collect { chunk ->
                     if (chunk is GenerationChunk.Messages) {
-                        replyText = chunk.messages.drop(messages.size)
-                            .filter { it.role == MessageRole.ASSISTANT }
-                            .flatMap { it.parts }
-                            .filterIsInstance<UIMessagePart.Text>()
-                            .joinToString("") { it.text }
-                            .trim()
+                        replyText = extractNewAssistantText(messages, chunk.messages)
                     }
                 }
 
-                if (replyText.isBlank() || replyText == "·" || replyText == "[PASS]") return@launch
+                if (replyText.isNotBlank() && replyText != "·" &&
+                    replyText != "[PASS]" && replyText != "[SKIP]"
+                ) break
+                // 生成期间已挂断就不再重试，挂断回复会另外触发
+                if (callId.isNotBlank() &&
+                    !me.rerere.rikkahub.voice.ActiveCallContext.isActive(
+                        conversationId.toString(), callId
+                    )
+                ) break
+                Log.w(TAG, "triggerVoiceCallContextReply: empty reply attempt=$attempt mustReply=$mustReply")
+                }
+                if (replyText.isBlank() || replyText == "·" ||
+                    replyText == "[PASS]" || replyText == "[SKIP]"
+                ) return@launch
 
-                // 生成期间她开口/打字了：这一轮作废，她那轮的注入块已带上动向
+                // 生成期间她开口/打字了：这一轮作废，她那轮照常回复
                 val latest = conversationRepo.getConversationById(conversationId)
                     ?: getConversationFlow(conversationId).value
                 val userSentNew = latest.messageNodes.size > nodeCountBefore &&
@@ -1253,7 +1519,11 @@ class ChatService(
                 val aiMessage = UIMessage(
                     role = MessageRole.ASSISTANT,
                     parts = listOf(UIMessagePart.Text(replyText)),
-                    annotations = listOf(UIMessageAnnotation.VoiceCall(callId)),
+                    // 接通首句聊天框也显示（字幕/朗读照常走通话监控）；
+                    // 画面触发的通话内回复仍只在通话界面，不进聊天框
+                    annotations = listOf(
+                        UIMessageAnnotation.VoiceCall(callId, showInChat = mustReply)
+                    ),
                 )
                 appendMessagesUnderLock(conversationId, listOf(aiMessage))
                 fireMemoryHooksForVoiceCall(conversationId, listOf(aiMessage))
@@ -1297,7 +1567,8 @@ class ChatService(
     /**
      * 电话结束后触发他一轮聊天回复：她接通后挂断、响铃拒接、她打来又取消、
      * 来电超时取消都走这里。事件只进系统层、不伪装成她说的话、不进聊天记录；
-     * 回复是普通聊天消息，原文照常进同一窗口和记忆钩子。
+     * 回复是普通聊天消息，显示在当前聊天窗口、禁止情绪标签（与接通后
+     * 显示在通话界面、带情绪标签的回复严格区分），原文进同一窗口和记忆钩子。
      * 她挂断后先打字也不跳过：她那轮可能在灰字条落盘前就生成了，
      * 跳过就等于他永远不知道对方已挂断。等她那轮结束再补这一句。
      */
@@ -1367,7 +1638,7 @@ class ChatService(
                 }
                 answered -> {
                     val direction = if (incoming) "这通电话是你打给她的" else "这通电话是她打给你的"
-                    "[对方已挂断 · 后台静默带入，她看不见这一段] 对方已挂断：她刚刚挂断了你们正在进行的${kind}，" +
+                    "[对方挂断了你的来电 · 后台静默带入，她看不见这一段] 对方挂断了你的来电：她刚刚挂断了你们正在进行的${kind}，" +
                         "通话时长 $durationText，$direction。现在已经不在通话里了。" +
                         "结合刚才通话的原文和上下文，在聊天里自然地回她一两句短话，" +
                         "让她知道你知道她挂断了。不要假装还在通话，不要猜她为什么挂、" +
@@ -1388,22 +1659,25 @@ class ChatService(
                         "你在响铃时挂断拒接了，没有接听。结合上下文在聊天里自然地回她" +
                         "一两句短话，不要假装接通过，也不要假装是她挂的。"
                 incoming && endedBy == "timeout" ->
-                    "[对方长时间没接已取消 · 后台静默带入，她看不见这一段] 对方长时间没接已取消：" +
+                    "[对方长时间不接电话，已自动取消 · 后台静默带入，她看不见这一段] 对方长时间不接电话，已自动取消：" +
                         "你刚刚主动给她打${kind}，她犹豫了很久一直没接，等到超时，这通电话已经取消了。结合上下文在聊天里" +
                         "自然地回她一两句短话，不要假装接通过，也不要责怪她。"
                 incoming ->
-                    "[对方已挂断拒接 · 后台静默带入，她看不见这一段] 对方已挂断：你刚刚主动给她打${kind}，" +
+                    "[对方挂断了你的来电 · 后台静默带入，她看不见这一段] 对方挂断了你的来电：你刚刚主动给她打${kind}，" +
                         "她直接挂断拒接了，没有接听。结合上下文在聊天里自然地回她一两句短话，" +
                         "让她知道你知道她挂了，不要假装接通过，也不要责怪或逼问。"
                 else ->
-                    "[对方已挂断取消 · 后台静默带入，她看不见这一段] 对方已挂断：她刚刚给你打${kind}，" +
+                    "[对方挂断了你的来电 · 后台静默带入，她看不见这一段] 对方挂断了你的来电：她刚刚给你打${kind}，" +
                         "但在你接听前她主动挂断取消了。结合上下文在聊天里自然地回她一两句短话，" +
                         "让她知道你知道她打过又挂了，不要假装已经接通，也不要责怪或逼问。"
             } + (if (summaryText.isNotBlank()) {
                 "聊天框灰字记录是「$summaryText」，这就是这通电话的记录。"
             } else {
                 ""
-            }) + "现在必须在聊天里回她一两句短话，让她知道你知道电话已经挂断了。" +
+            }) + "语音/视频通话已结束，请用文字回复，禁止再携带情绪标签。" +
+                "刚才那通是${kind}。" +
+                "现在必须在当前聊天窗口用文字回她一两句短话，让她知道你知道电话已经挂断了；" +
+                "这句回复显示在聊天框，不是通话界面，不会被念出来。" +
                 "只说正文，不要 markdown、thinking、代码、情绪标签或舞台说明，" +
                 "不要提系统事件、后台提示或工具，也不要只回「·」或 [PASS]。"
 
@@ -1445,12 +1719,7 @@ class ChatService(
                     extraSystemPrompt = eventDescription,
                 ).collect { chunk ->
                     if (chunk is GenerationChunk.Messages) {
-                        replyText = chunk.messages.drop(messages.size)
-                            .filter { it.role == MessageRole.ASSISTANT }
-                            .flatMap { it.parts }
-                            .filterIsInstance<UIMessagePart.Text>()
-                            .joinToString("") { it.text }
-                            .trim()
+                        replyText = extractNewAssistantText(messages, chunk.messages)
                     }
                 }
                 // 挂断后是打字聊天：情绪标签只在通话朗读时用，兜底去掉，
@@ -1478,12 +1747,21 @@ class ChatService(
                 if (job.isActive) withTimeoutOrNull(15_000) { job.join() }
             }
 
+            // 期间她又接通了新电话：旧挂断回复不串进新通话，放弃这一句
+            if (me.rerere.rikkahub.voice.ActiveCallContext
+                    .isInCallFor(conversationId.toString())
+            ) {
+                Log.i(TAG, "generateVoiceCallEndedReply: new call started, skip")
+                return
+            }
             val aiMessage = UIMessage(
                 role = MessageRole.ASSISTANT,
                 parts = listOf(UIMessagePart.Text(replyText)),
             )
             appendMessagesUnderLock(conversationId, listOf(aiMessage))
             fireMemoryHooksForVoiceCall(conversationId, listOf(aiMessage))
+            // 挂断回复后她一分钟没回话，同样触发查岗
+            scheduleIdleCheck(conversationId)
 
             if (!isForeground.value) {
                 val senderName = if (assistant.useAssistantAvatar) {
@@ -1525,6 +1803,8 @@ class ChatService(
         message: UIMessage,
         regenerateAssistantMsg: Boolean = true
     ) {
+        // 她在操作：旧查岗计时作废，他新回复完再重新计时
+        idleCheckJobs.remove(conversationId)?.cancel()
         val session = getOrCreateSession(conversationId)
         session.getJob()?.cancel()
 
@@ -1542,12 +1822,21 @@ class ChatService(
                         saveConversation(conversationId, newConversation)
                     }
                     handleMessageComplete(conversationId)
+                    scheduleIdleCheck(conversationId)
                 } else {
                     if (regenerateAssistantMsg) {
                         val conversation = session.state.value
                         val node = conversation.getMessageNodeByMessage(message)
                         val nodeIndex = conversation.messageNodes.indexOf(node)
-                        handleMessageComplete(conversationId, messageRange = 0..<nodeIndex)
+                        // 重生成的通话回复保留通话标识，不漏标进聊天框
+                        handleMessageComplete(
+                            conversationId,
+                            messageRange = 0..<nodeIndex,
+                            responseAnnotations = message.annotations.filter {
+                                it is UIMessageAnnotation.VoiceCall
+                            },
+                        )
+                        scheduleIdleCheck(conversationId)
                     } else {
                         session.saveMutex.withLock {
                             saveConversation(conversationId, session.state.value)
@@ -1574,6 +1863,7 @@ class ChatService(
         reason: String = "",
         answer: String? = null,
     ) {
+        idleCheckJobs.remove(conversationId)?.cancel()
         val session = getOrCreateSession(conversationId)
         session.getJob()?.cancel()
 
@@ -1619,6 +1909,7 @@ class ChatService(
                 // Only continue generation when all pending tools are handled
                 if (!hasPendingTools) {
                     handleMessageComplete(conversationId)
+                    scheduleIdleCheck(conversationId)
                 }
 
                 _generationDoneFlow.emit(conversationId)
@@ -1683,7 +1974,7 @@ class ChatService(
             // 标签只在通话朗读时用，不让他模仿历史通话回复带到文字里
             val stripTagsAfterCall = !inCall && responseAnnotations.isEmpty() &&
                 conversation.currentMessages.takeLast(40).any {
-                    it.isVoiceCallHidden || it.voiceCallSummaryContextText() != null
+                    it.isVoiceCallMessage || it.voiceCallSummaryContextText() != null
                 }
             // start generating
             generationHandler.generateText(
@@ -1704,11 +1995,10 @@ class ChatService(
                 },
                 assistant = assistant,
                 conversationSystemPrompt = conversation.customSystemPrompt,
-                // 心潮信号+实时动向无条件进顶层系统层：拼在
-                // conversationSystemPrompt 里时，助手没开「允许对话单独
-                // 重写 system prompt」就整段被丢，通话/聊天都看不到动向。
-                extraSystemPrompt = XinchaoInjector.consumePendingSignals() +
-                    me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock(),
+                // 心潮信号无条件进顶层系统层。消息动向已取消推送：
+                // 不再往聊天/通话任何一轮塞动向，他要知道她在干什么，
+                // 靠一分钟没回话触发查岗时自己调 realtime_query 工具查。
+                extraSystemPrompt = XinchaoInjector.consumePendingSignals(),
                 workspaceCwd = conversation.workspaceCwd,
                 memories = if (assistant.useGlobalMemory) {
                     memoryRepository.getGlobalMemories()
@@ -1823,10 +2113,28 @@ addAll(localTools.getTools(assistant.localTools, me.rerere.rikkahub.data.ai.tool
                                     msg.annotations.containsAll(responseAnnotations)
                             }
                             chunk.messages.mapIndexed { index, msg ->
-                                if (anchor >= 0 && index > anchor && msg.role == MessageRole.ASSISTANT &&
-                                    !msg.annotations.containsAll(responseAnnotations)
-                                ) {
-                                    msg.copy(annotations = msg.annotations + responseAnnotations)
+                                if (anchor >= 0 && index > anchor && msg.role == MessageRole.ASSISTANT) {
+                                    msg.copy(
+                                        annotations = if (
+                                            msg.annotations.containsAll(responseAnnotations)
+                                        ) {
+                                            msg.annotations
+                                        } else {
+                                            msg.annotations + responseAnnotations
+                                        },
+                                        // 模型模仿历史通话标识写进回复时落盘前去掉，
+                                        // 不然字幕/TTS/记忆里都会带「[通话中·你说的话]」
+                                        parts = msg.parts.map { part ->
+                                            if (part is UIMessagePart.Text) {
+                                                part.copy(
+                                                    text = me.rerere.rikkahub.voice
+                                                        .stripVoiceCallMarkers(part.text)
+                                                )
+                                            } else {
+                                                part
+                                            }
+                                        },
+                                    )
                                 } else {
                                     msg
                                 }
@@ -2530,6 +2838,8 @@ launchWithConversationReference(conversationId) {
         parts: List<UIMessagePart>
     ) {
         if (parts.isEmptyInputMessage()) return
+        // 她在编辑消息：查岗计时作废
+        idleCheckJobs.remove(conversationId)?.cancel()
 
         val currentConversation = getConversationFlow(conversationId).value
         val settings = settingsStore.settingsFlow.first()
@@ -2548,6 +2858,10 @@ launchWithConversationReference(conversationId) {
                 messages = node.messages + UIMessage(
                     role = node.role,
                     parts = processedParts,
+                    // 编辑过的通话原文保留标识，不丢 showInChat
+                    annotations = node.messages
+                        .firstOrNull { it.id == messageId }?.annotations
+                        ?: emptyList(),
                 ),
                 selectIndex = node.messages.size
             )

@@ -83,6 +83,11 @@ fun IncomingCallPage(
     }
 
     LaunchedEffect(conversationId, reason, video) {
+        // 来电页已露面：撤掉后台全屏通知，别接完还挂着
+        runCatching {
+            context.getSystemService(android.app.NotificationManager::class.java)
+                ?.cancel(9101)
+        }
         val vibrator = getVibrator(context)
         // 震动失败（无权限/无马达）不能把来电页带崩
         runCatching {
@@ -166,6 +171,9 @@ fun IncomingCallPage(
                     },
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 16.sp,
+                    // 他写的原因再长也不能把接听/挂断顶出屏幕
+                    maxLines = 3,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
             }
@@ -174,9 +182,13 @@ fun IncomingCallPage(
                 Spacer(modifier = Modifier.size(150.dp))
             } else {
                 Row(
-                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    // 按钮改小、两者距离拉远：贴向左右两边，不挤在中间
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(bottom = 56.dp).fillMaxWidth()
+                    modifier = Modifier
+                        .padding(bottom = 56.dp)
+                        .padding(horizontal = 16.dp)
+                        .fillMaxWidth()
                 ) {
                     // 参考图：左红大圆挂断（白色听筒横放）、右绿大圆接听（白色听筒斜放）
                     IncomingCallButton("挂断", { act(onDecline) }, ColorDecline, iconRotation = 135f)
@@ -195,18 +207,18 @@ private fun IncomingCallButton(
     iconRotation: Float,
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Surface(onClick = onClick, shape = CircleShape, color = backgroundColor, modifier = Modifier.size(84.dp)) {
+        Surface(onClick = onClick, shape = CircleShape, color = backgroundColor, modifier = Modifier.size(72.dp)) {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                 Icon(
                     PhoneHandsetIcon,
                     label,
                     tint = Color.White,
-                    modifier = Modifier.size(42.dp).rotate(iconRotation)
+                    modifier = Modifier.size(36.dp).rotate(iconRotation)
                 )
             }
         }
         Spacer(modifier = Modifier.size(8.dp))
-        Text(label, color = Color.White, fontSize = 16.sp)
+        Text(label, color = Color.White, fontSize = 15.sp)
     }
 }
 

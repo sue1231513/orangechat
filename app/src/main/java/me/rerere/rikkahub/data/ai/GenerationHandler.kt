@@ -45,6 +45,7 @@ import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.handleMessageChunk
 import me.rerere.ai.ui.limitContext
 import me.rerere.ai.ui.isVoiceCallHidden
+import me.rerere.ai.ui.isVoiceCallMessage
 import me.rerere.ai.ui.voiceCallSummaryContextText
 import me.rerere.ai.ui.withVoiceCallContextMarker
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
@@ -105,9 +106,9 @@ class GenerationHandler(
         maxSteps: Int = 256,
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
         conversationSystemPrompt: String? = null,
-        // 后台静默注入（实时动向/心潮/通话事件）：无条件拼进顶层系统层。
+        // 后台静默注入（心潮/通话事件/查岗触发）：无条件拼进顶层系统层。
         // 不能塞 conversationSystemPrompt——助手没开「允许对话单独重写
-        // system prompt」（默认关）时那一整段会被丢弃，动向就永远进不了上下文。
+        // system prompt」（默认关）时那一整段会被丢弃，事件就永远进不了上下文。
         extraSystemPrompt: String? = null,
         workspaceCwd: String? = null,
         pluginPromptInjections: List<String> = emptyList(),
@@ -372,6 +373,18 @@ class GenerationHandler(
                     )
                 )
             )
+
+            // 通话信号工具执行后终止本轮循环：挂断/拨号/接听决定都已发出，
+            // 再让模型续写一句会和挂断回复/来电页重复串台。
+            if (executedTools.any {
+                    it.toolName == "end_voice_call" ||
+                        it.toolName == "request_voice_call" ||
+                        it.toolName == "answer_voice_call"
+                }
+            ) {
+                Log.i(TAG, "generateText: voice call signal tool executed, stop loop")
+                break
+            }
         }
  
     }.throttleLatest(STREAM_UI_THROTTLE_MS)
@@ -421,8 +434,14 @@ class GenerationHandler(
                 // system 丢掉，Claude/Gemini 合并时也受上下文条数截断影响，
                 // 结果就是他看不到刚打过电话。这里从完整历史取最近 3 条带上，
                 // 下面 internalMessages 里再把原条摘掉，避免重复。
-                messages.mapNotNull { it.voiceCallSummaryContextText() }
-                    .takeLast(3)
+                // 正在通话时不拼旧通话条：条里「已结束禁标签」会和当前
+                // 通话「每句带标签」互相矛盾。只带最近一通，挂断后才拼。
+                if (ActiveCallContext.isInCallFor(conversationId ?: "")) {
+                    emptyList()
+                } else {
+                    messages.mapNotNull { it.voiceCallSummaryContextText() }
+                        .takeLast(1)
+                }
                     .forEach { summaryText ->
                         appendLine()
                         appendLine()
@@ -436,7 +455,7 @@ class GenerationHandler(
                     ActiveCallContext.postCallPromptFor(
                         conversationId = conversationId,
                         hasRecentVoiceCall = messages.takeLast(40).any {
-                            it.isVoiceCallHidden || it.voiceCallSummaryContextText() != null
+                            it.isVoiceCallMessage || it.voiceCallSummaryContextText() != null
                         },
                     )
                 )

@@ -147,7 +147,9 @@ fun CallHistoryPage(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                // 预览只显示正文：情绪标签/markdown 不露（详情看原文）
                                 val preview = record.lines.firstOrNull()?.text
+                                    ?.let { me.rerere.rikkahub.voice.cleanCallDisplayText(it) }
                                 if (!preview.isNullOrBlank()) {
                                     Text(
                                         preview,
@@ -293,7 +295,15 @@ private fun CallRecordDetail(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Text(line.text, style = MaterialTheme.typography.bodyLarge)
+                    // 详情显示正文：他的情绪标签/markdown 不露（原文数据保留）
+                    Text(
+                        if (line.speaker == "assistant") {
+                            me.rerere.rikkahub.voice.cleanCallDisplayText(line.text)
+                        } else {
+                            line.text
+                        },
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
                 }
             }
         }
@@ -310,7 +320,12 @@ private fun formatClock(ms: Long): String =
     SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ms))
 
 private fun formatDuration(seconds: Long): String {
-    val m = seconds / 60
+    val h = seconds / 3600
+    val m = (seconds % 3600) / 60
     val s = seconds % 60
-    return if (m > 0) "${m}分${s}秒" else "${s}秒"
+    return when {
+        h > 0 -> "${h}小时${m}分${s}秒"
+        m > 0 -> "${m}分${s}秒"
+        else -> "${s}秒"
+    }
 }

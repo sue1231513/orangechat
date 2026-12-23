@@ -83,11 +83,22 @@ class RikkaNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         super.onNotificationPosted(sbn)
         addNotification(sbn)
-        // 实时注入：通知一来就记下，她正和 Eli 说话时下一句回复就能带上
+        // 只落盘记录（不推送）：她一分钟没回话查岗时他调工具自己查
         try {
             val extras = sbn.notification.extras
             val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-            val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+            // MessagingStyle/大文本通知 EXTRA_TEXT 常为空，退到大文本/消息数组
+            val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+                ?.takeIf { it.isNotBlank() }
+                ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+                    ?.takeIf { it.isNotBlank() }
+                ?: runCatching {
+                    @Suppress("DEPRECATION")
+                    (extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+                        ?.lastOrNull() as? android.os.Bundle)
+                        ?.getCharSequence("text")?.toString()
+                }.getOrNull()
+                ?: ""
             val appLabel = try {
                 packageManager.getApplicationLabel(
                     packageManager.getApplicationInfo(sbn.packageName, 0)

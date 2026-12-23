@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.CallEnd01
 import me.rerere.rikkahub.data.model.Avatar
@@ -24,15 +25,37 @@ private val ColorHangUp = Color(0xFFE5484D)
 fun CallingWaitScreen(
     assistantName: String = "",
     assistantAvatar: Avatar? = null,
+    ringingStartedAtMs: Long = 0L,
     onCancel: () -> Unit
 ) {
+    // 等待计时只显示走动，不计入通话时长（接通后通话界面从 00:00 重新算）；
+    // 按响铃起始时刻算，退出等待页再回来不归零
+    var waitSeconds by remember(ringingStartedAtMs) {
+        mutableIntStateOf(
+            if (ringingStartedAtMs > 0) {
+                ((System.currentTimeMillis() - ringingStartedAtMs) / 1000)
+                    .toInt().coerceAtLeast(0)
+            } else 0
+        )
+    }
+    LaunchedEffect(ringingStartedAtMs) {
+        while (true) {
+            delay(1000)
+            waitSeconds = if (ringingStartedAtMs > 0) {
+                ((System.currentTimeMillis() - ringingStartedAtMs) / 1000)
+                    .toInt().coerceAtLeast(0)
+            } else {
+                waitSeconds + 1
+            }
+        }
+    }
     Column(
         modifier = Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Spacer(Modifier.height(48.dp))
         Text(
-            "00:00",
+            "%02d:%02d".format(waitSeconds / 60, waitSeconds % 60),
             color = Color.White,
             fontSize = 22.sp,
             fontWeight = FontWeight.Medium

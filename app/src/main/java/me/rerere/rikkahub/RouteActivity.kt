@@ -330,6 +330,51 @@ class RouteActivity : ComponentActivity() {
         }
     }
 
+    /** Eli 主动来电且应用不在前台：全屏通知拉起来电页（锁屏也能亮屏）。 */
+    private fun showIncomingCallNotification(reason: String, video: Boolean) {
+        try {
+            val manager = getSystemService(android.app.NotificationManager::class.java)
+                ?: return
+            val channelId = "incoming_call"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.createNotificationChannel(
+                    android.app.NotificationChannel(
+                        channelId,
+                        "来电",
+                        android.app.NotificationManager.IMPORTANCE_HIGH,
+                    ).apply { description = "Eli 主动打电话时提醒" }
+                )
+            }
+            val fullScreenIntent = Intent(this, RouteActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val pending = android.app.PendingIntent.getActivity(
+                this, 9101, fullScreenIntent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                    android.app.PendingIntent.FLAG_IMMUTABLE,
+            )
+            val builder = androidx.core.app.NotificationCompat.Builder(this, channelId)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(if (video) "Eli 给你打视频电话" else "Eli 给你打电话")
+                .setContentText(reason.ifBlank { "点开接听" })
+                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_MAX)
+                .setCategory(androidx.core.app.NotificationCompat.CATEGORY_CALL)
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .setTimeoutAfter(30_000)
+            val canFullScreen = Build.VERSION.SDK_INT < 34 ||
+                manager.canUseFullScreenIntent()
+            if (canFullScreen) {
+                builder.setFullScreenIntent(pending, true)
+            }
+            manager.notify(9101, builder.build())
+        } catch (e: Exception) {
+            Log.e(TAG, "来电通知发送失败", e)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
     }
@@ -378,6 +423,16 @@ class RouteActivity : ComponentActivity() {
 
         ShareHandler(backStack)
 
+        // 冷启动（Activity 被回收、通话服务还活着）点悬浮球/通话通知进来：
+        // onNewIntent 不会走，这里处理初始 intent 的通话 extra。
+        LaunchedEffect(Unit) {
+            intent.getStringExtra("openVoiceCallConversationId")?.let { convId ->
+                if (backStack.none { it is Screen.VoiceCall && it.conversationId == convId }) {
+                    backStack.add(Screen.VoiceCall(convId))
+                }
+            }
+        }
+
         // 监听 App 事件: TTS 朗读 / AI 主动发起语音通话
         LaunchedEffect(tts) {
             eventBus.events.collect { event ->
@@ -393,6 +448,22 @@ class RouteActivity : ComponentActivity() {
                         val alreadyIncoming = backStack.any { it is Screen.IncomingCall }
                         if (!alreadyIncoming) {
                             backStack.add(Screen.IncomingCall(convId, event.reason, event.video))
+                            // 响铃期间他也知道电话在响：先写 ringing 状态，
+                            // 接听启动服务时会被正式 callId 覆盖，拒接/超时清掉
+                            me.rerere.rikkahub.voice.ActiveCallContext.ringing(
+                                conversationId = convId,
+                                callId = "incoming-$convId",
+                                video = event.video,
+                                incoming = true,
+                            )
+                        }
+                        // 应用在后台/锁屏时来电页拉不起来：发全屏通知把她叫回来，
+                        // 不然震动 30 秒超时她什么都看不到就「对方已取消」了。
+                        if (!lifecycle.currentState.isAtLeast(
+                                androidx.lifecycle.Lifecycle.State.RESUMED
+                            )
+                        ) {
+                            showIncomingCallNotification(event.reason, event.video)
                         }
                     }
                 }
@@ -865,6 +936,31 @@ entry<Screen.Extensions> {
                                         // 先停掉聊天侧的 TTS, 避免音频焦点抢占导致 ASR 识别质量下降
                                         // (AI 刚说完话触发主动来电时, 聊天页的 TTS 可能还在播放)
                                         runCatching { tts.stop() }
+                                        // 点接听按钮就直接触发：立刻启动通话服务接通，
+                                        // 服务随即触发他先开口，不等通话页的权限 effect。
+                                        // 没麦克风权限时不能起麦克风前台服务，仍走通话页
+                                        // 申请权限后启动（原路径）。
+                                        if (checkSelfPermission(
+                                                android.Manifest.permission.RECORD_AUDIO
+                                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                                            VoiceCallService.activeConversationId.value == null
+                                        ) {
+                                            runCatching {
+                                                startService(
+                                                    Intent(
+                                                        this@RouteActivity,
+                                                        VoiceCallService::class.java
+                                                    ).apply {
+                                                        putExtra("conversationId", convId)
+                                                        putExtra("video", key.video)
+                                                        putExtra("preAccepted", true)
+                                                        putExtra("incomingReason", key.reason)
+                                                    }
+                                                )
+                                            }.onFailure {
+                                                Log.e(TAG, "点接听启动通话服务失败", it)
+                                            }
+                                        }
                                         // 替换来电页为通话页；他主动打的、她已接听，不再响铃问接不接。
                                         // 走本地语音路径，通话期间能调 MCP/本地工具（和聊天一样）
                                         backStack.removeLastEntry(key)
@@ -878,6 +974,9 @@ entry<Screen.Extensions> {
                                         )
                                     },
                                     onDecline = {
+                                        me.rerere.rikkahub.voice.ActiveCallContext.clear(
+                                            key.conversationId, "incoming-${key.conversationId}"
+                                        )
                                         backStack.removeLastEntry(key)
                                         // 先留「已拒绝」通话条，再触发他回复；
                                         // 同一顺序链落盘，回复不会跑到灰字条前面。
@@ -897,6 +996,9 @@ entry<Screen.Extensions> {
                                     },
                                     onTimeout = {
                                         // 犹豫超时，他取消：先留「对方已取消」条，再触发他的回复
+                                        me.rerere.rikkahub.voice.ActiveCallContext.clear(
+                                            key.conversationId, "incoming-${key.conversationId}"
+                                        )
                                         backStack.removeLastEntry(key)
                                         runCatching {
                                             chatService.appendVoiceCallSummary(

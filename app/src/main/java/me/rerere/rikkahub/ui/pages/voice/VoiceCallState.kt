@@ -34,6 +34,8 @@ data class VoiceCallUiState(
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = true,
     val callDurationSeconds: Int = 0,
+    // 响铃起始时刻：等待页计时按它算，退出重进不归零（不计入通话时长）
+    val ringingStartedAtMs: Long = 0L,
     val dialogue: List<DialogueLine> = emptyList(),
     val queuedMessages: Int = 0,
     // 实时 ASR 返回的用户情绪，供 UI 与心潮集成使用

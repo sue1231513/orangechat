@@ -19,7 +19,14 @@ class SentenceSplitter(
         for (ch in text) {
             buffer.append(ch)
             if (ch in sentenceEnders) { emitBuffer(); continue }
-            if (buffer.length >= maxLength) { emitBuffer(); continue }
+            if (buffer.length >= maxLength) {
+                // 硬切避开未闭合的情绪标签 [softly，别把标签切成两半送合成
+                val unclosedTag = buffer.lastIndexOf('[') > buffer.lastIndexOf(']')
+                if (!unclosedTag || buffer.length >= maxLength + 40) {
+                    emitBuffer()
+                }
+                continue
+            }
         }
     }
     fun flush() { emitBuffer() }

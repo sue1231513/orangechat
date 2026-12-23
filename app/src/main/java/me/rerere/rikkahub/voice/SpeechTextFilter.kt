@@ -20,10 +20,23 @@ fun cleanCallDisplayText(text: String): String {
  * 只认白名单，不动普通英文方括号和 markdown 链接文字。
  */
 fun stripEmotionTags(text: String): String =
-    text.replace(EMOTION_TAG_REGEX, "").replace(Regex(" {2,}"), " ")
+    stripVoiceCallMarkers(text).replace(EMOTION_TAG_REGEX, "").replace(Regex(" {2,}"), " ")
+
+/**
+ * 通话原文进上下文的后台标识（[通话中·你说的话] 等）只给模型看：
+ * 模型会模仿历史通话回复、把标识写进新回复，朗读/字幕/聊天显示
+ * 都必须整段去掉，绝不能念出「通话中你说的话」。含她口述的
+ * 「[通话中]你说的话」变体。
+ */
+fun stripVoiceCallMarkers(text: String): String =
+    text.replace(VOICE_CALL_MARKER_REGEX, "").replace(Regex(" {2,}"), " ")
+
+private val VOICE_CALL_MARKER_REGEX = Regex(
+    """[\[【]\s*通话中\s*(?:·\s*(?:她说的话|你说的话)\s*)?[\]】]\s*(?:(?:她说的话|你说的话)(?![\u4e00-\u9fff])\s*)?"""
+)
 
 private val EMOTION_TAG_REGEX = Regex(
-    "\\[(?:" + listOf(
+    "\\[\\s*(?:" + listOf(
         // 基础情绪
         "happy", "happily", "excited", "softly", "whispers", "whisper", "angry",
         "annoyed", "sad", "sorrowful", "teasing", "playfully", "serious",
@@ -38,7 +51,7 @@ private val EMOTION_TAG_REGEX = Regex(
         "slowly", "beginning to speak", "interrupting",
         // 旧简版清单里出现过的
         "affectionate", "surprised", "embarrassed", "sleepy",
-    ).joinToString("|") { Regex.escape(it) } + ")\\] ?",
+    ).joinToString("|") { Regex.escape(it) } + ")\\s*\\] ?",
     RegexOption.IGNORE_CASE,
 )
 
@@ -250,6 +263,10 @@ class SpeechTextFilter(private val keepEmotionTags: Boolean = false) {
         }
         if (ch == '[') {
             atLineStart = false
+            // 通话上下文标识 [通话中·你说的话]：模型模仿历史写出来时
+            // 朗读和字幕都整段去掉，绝不念「通话中你说的话」
+            val marker = VOICE_CALL_MARKER.find(rest)
+            if (marker != null) return marker.value.length
             // ElevenLabs 情绪标签 [happy]：朗读保留送 TTS，字幕整段去掉；
             // 后面紧跟 ( 的是链接文字，走下面链接逻辑不当标签
             val tag = EMOTION_TAG.find(rest)
@@ -326,6 +343,11 @@ class SpeechTextFilter(private val keepEmotionTags: Boolean = false) {
 
     /** rest 是否是某个标记的未完前缀（且已到 chunk 末尾）。 */
     private fun isMarkerPrefix(rest: String): Boolean {
+        // 通话标识被 chunk 切开（[通话 | 中·你说的话]）：扣住拼齐再整段去掉，
+        // 否则前半截会被念出来。rest 已是完整标识时不扣，consumeNormal 直接吃掉。
+        if (mode == Mode.NORMAL && rest.length < 16 &&
+            CALL_MARKERS.any { it.length > rest.length && it.startsWith(rest) }
+        ) return true
         // 情绪标签被 chunk 切开（[hap | py]）：扣住拼齐再判断，
         // 否则 [ 会先被当链接括号丢掉、happy 被念/显示出来
         if (mode == Mode.NORMAL && EMOTION_TAG_PREFIX.matches(rest)) return true
@@ -358,6 +380,20 @@ class SpeechTextFilter(private val keepEmotionTags: Boolean = false) {
         val THINK_CLOSE = listOf("</think>", "</thinking>", "</reasoning>", "</thought>")
         val NORMAL_MARKERS = THINK_OPEN + listOf("```", "~~~", "![", "](", "**", "__", "~~")
         val LINE_START_PREFIXES = setOf("-", "- ", "- [", "- [ ", "- [ ]", "- [x]", "- [X]", "+", ">")
+        // 通话上下文标识（含变体）：朗读/字幕整段去掉
+        val CALL_MARKERS = listOf(
+            "[通话中·她说的话] ", "[通话中·你说的话] ",
+            "[通话中·她说的话]", "[通话中·你说的话]",
+            "[通话中]她说的话", "[通话中]你说的话",
+            "[通话中] 她说的话", "[通话中] 你说的话",
+            "[通话中] ", "[通话中]",
+            "【通话中·她说的话】", "【通话中·你说的话】",
+            "【通话中】她说的话", "【通话中】你说的话", "【通话中】",
+        )
+        val VOICE_CALL_MARKER = Regex(
+            "^[\\[【]\\s*通话中\\s*(?:·\\s*(?:她说的话|你说的话)\\s*)?[\\]】]\\s*" +
+                "(?:(?:她说的话|你说的话)(?![\\u4e00-\\u9fff])\\s*)?"
+        )
         // ElevenLabs 情绪标签：英文方括号，如 [happy] [whisper] [clears throat]
         val EMOTION_TAG = Regex("^\\[[A-Za-z][A-Za-z '\\-]{0,30}\\]")
         // 未闭合的情绪标签前缀（chunk 末尾），如 [hap

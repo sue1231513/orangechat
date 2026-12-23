@@ -119,6 +119,7 @@ import me.rerere.rikkahub.utils.base64Encode
 import me.rerere.rikkahub.utils.openUrl
 import coil3.compose.AsyncImage
 import me.rerere.rikkahub.utils.splitIntoBubbleSegments
+import me.rerere.rikkahub.voice.stripEmotionTags
 import me.rerere.rikkahub.utils.urlDecode
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
@@ -198,10 +199,18 @@ fun ChatMessage(
         }
         ProvideTextStyle(textStyle) {
             MessagePartsBlock(
+                stripCallTags = message.annotations.any {
+                    it is UIMessageAnnotation.VoiceCall && it.showInChat
+                },
                 assistant = assistant,
                 role = message.role,
                 parts = message.parts,
-                annotations = message.annotations,
+                // 通话标注不是引用，不显示引用按钮；接通首句聊天框显示时
+                // 情绪标签在 MessagePartsBlock 里剥掉
+                annotations = message.annotations.filterNot {
+                    it is UIMessageAnnotation.VoiceCall ||
+                        it is UIMessageAnnotation.VoiceCallSummary
+                },
                 loading = loading,
                 model = model,
                 onToolApproval = onToolApproval,
@@ -295,6 +304,7 @@ fun ChatMessage(
 @OptIn(FlowPreview::class)
 @Composable
 private fun MessagePartsBlock(
+    stripCallTags: Boolean = false,
     assistant: Assistant?,
     role: MessageRole,
     model: Model?,
@@ -388,8 +398,12 @@ private fun MessagePartsBlock(
                 when (val part = block.part) {
                     is UIMessagePart.Text -> {
                         // 从显示文本中移除[zip:...]标记
-                        val displayText = remember(part.text) {
+                        val displayText = remember(part.text, stripCallTags) {
                             var result = part.text
+                            // 接通首句进聊天框：情绪标签/通话标识只给 TTS/模型，
+                            // 聊天框只显示正文
+                            if (stripCallTags) result = stripEmotionTags(result)
+                            result = result
                                 .replace(Regex("\\[zip:[^\\]]+\\]", RegexOption.IGNORE_CASE), "")
                                 .replace(Regex("\\[WebEmbed].*", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
                                 .replace(Regex("\\[WebBridge]\\n?", RegexOption.IGNORE_CASE), "")

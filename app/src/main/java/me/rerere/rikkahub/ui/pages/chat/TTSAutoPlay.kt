@@ -30,7 +30,10 @@ fun TTSAutoPlay(vm: ChatVM, setting: Settings, conversation: Conversation) {
             if (updatedSetting.displaySetting.autoPlayTTSAfterGeneration) {
                 val lastMessage = currentConversation.currentMessages.lastOrNull()
                 if (lastMessage != null && lastMessage.role == MessageRole.ASSISTANT) {
-                    val text = lastMessage.toText()
+                    // 聊天朗读不念通话标识/情绪标签
+                    val text = me.rerere.rikkahub.voice.stripEmotionTags(
+                        lastMessage.toText()
+                    )
                     val textToSpeak = if (updatedSetting.displaySetting.ttsOnlyReadQuoted) {
                         text.extractQuotedContentAsText() ?: text
                     } else {

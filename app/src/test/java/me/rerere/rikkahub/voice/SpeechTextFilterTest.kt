@@ -128,6 +128,32 @@ class SpeechTextFilterTest {
     }
 
     @Test
+    fun voiceCallMarkerNeverSpokenOrShown() {
+        // 模型模仿历史标识写进回复：朗读/字幕都不能出现「通话中你说的话」
+        val tagged = "[通话中·你说的话] [softly]宝宝，我在。[pauses][whispers]想你了"
+        val tts = SpeechTextFilter(keepEmotionTags = true)
+        assertEquals(
+            "[softly]宝宝，我在。[pauses][whispers]想你了",
+            (tts.feed(tagged) + tts.flush()).trim(),
+        )
+        assertEquals("宝宝，我在。想你了", cleanCallDisplayText(tagged))
+        // 她口述的变体
+        assertEquals("宝宝", cleanCallDisplayText("[通话中]你说的话 宝宝"))
+        assertEquals("宝宝", stripVoiceCallMarkers("[通话中·你说的话] 宝宝").trim())
+        assertEquals("宝宝", stripEmotionTags("[通话中·你说的话] [softly]宝宝").trim())
+    }
+
+    @Test
+    fun voiceCallMarkerSplitAcrossChunks() {
+        val tts = SpeechTextFilter(keepEmotionTags = true)
+        val spoken = tts.feed("[通话") + tts.feed("中·你说的话] [happy]宝宝")
+        assertEquals("[happy]宝宝", (spoken + tts.flush()).trim())
+        val display = SpeechTextFilter()
+        val shown = display.feed("[通话中·你说") + display.feed("的话] 宝宝")
+        assertEquals("宝宝", (shown + display.flush()).trim())
+    }
+
+    @Test
     fun fenceSplitAcrossChunks() {
         val f = SpeechTextFilter()
         val out = f.feed("``") + f.feed("`thinking\n秘密\n``") + f.feed("`\n正文")

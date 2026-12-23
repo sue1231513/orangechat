@@ -67,6 +67,14 @@ class ActiveCallContextTest {
         assertTrue(prompt.contains("每一句话都一定要带英文情绪标签"))
         assertTrue(prompt.contains("不许出现没有标签的裸句"))
         assertTrue(prompt.contains("显示时会被过滤掉"))
+        // 一句话可以多个标签，不是只能一个
+        assertTrue(prompt.contains("一句话可以带多个标签"))
+        // 主动挂断工具写进提示词：先说再调 end_voice_call
+        assertTrue(prompt.contains("end_voice_call"))
+        assertTrue(prompt.contains("必须调用 end_voice_call"))
+        assertTrue(prompt.contains("你已挂断"))
+        // 标识绝不输出
+        assertTrue(prompt.contains("绝对不要写这种标识"))
     }
 
     @Test
@@ -118,7 +126,8 @@ class ActiveCallContextTest {
         )
         // 灰字还没进历史时也带：hasRecentVoiceCall=false 照样直达
         val prompt = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = false)
-        assertTrue(prompt.contains("对方已挂断"))
+        assertTrue(prompt.contains("对方挂断了你的来电"))
+        assertTrue(prompt.contains("语音/视频通话已结束，请用文字回复，禁止再携带情绪标签"))
         assertTrue(prompt.contains("语音通话 03:24"))
         assertTrue(prompt.contains("现在不在通话中"))
         assertEquals("", ActiveCallContext.postCallPromptFor("conv-2", hasRecentVoiceCall = false))
@@ -137,7 +146,8 @@ class ActiveCallContextTest {
             answered = false,
         )
         val prompt = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = false)
-        assertTrue(prompt.contains("对方长时间没接已取消"))
+        assertTrue(prompt.contains("对方长时间不接电话，已自动取消"))
+        assertTrue(prompt.contains("语音/视频通话已结束，请用文字回复，禁止再携带情绪标签"))
         assertTrue(prompt.contains("语音通话 对方已取消"))
     }
 
@@ -150,7 +160,7 @@ class ActiveCallContextTest {
         val ended = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = true)
         assertTrue(ended.contains("现在不在通话中"))
         assertTrue(ended.contains("已经挂断结束"))
-        assertTrue(ended.contains("打字回复绝对不要带"))
+        assertTrue(ended.contains("语音/视频通话已结束，请用文字回复，禁止再携带情绪标签"))
         assertTrue(ended.contains("[通话中·她说的话]"))
 
         // 正在通话：不带结束说明（通话状态提示已经在带）

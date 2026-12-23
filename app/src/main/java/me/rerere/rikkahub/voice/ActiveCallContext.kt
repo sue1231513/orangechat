@@ -54,43 +54,46 @@ object ActiveCallContext {
         )
     }
 
-    /** 她挂断时第一句就是「对方已挂断」，不让模型靠灰字条猜。 */
+    /** 她挂断时第一句就是「对方挂断了你的来电」，不让模型靠灰字条猜。 */
     fun endedPromptFor(conversationId: String?): String {
         val ended = lastEnded ?: return ""
         if (conversationId.isNullOrBlank() || ended.conversationId != conversationId) return ""
         if (isInCallFor(conversationId)) return ""
+        // 挂断事实只在半小时内带：几天后回来打字不能还说「她刚刚挂断了」
+        if (System.currentTimeMillis() - ended.endedAtMs > 30 * 60_000L) return ""
         val kind = if (ended.video) "视频通话" else "语音通话"
         val headline = when {
-            ended.answered && ended.endedBy == "user" -> "对方已挂断"
-            !ended.answered && ended.incoming && ended.endedBy == "user" -> "对方已挂断拒接"
-            !ended.answered && !ended.incoming && ended.endedBy == "user" -> "对方已挂断取消"
+            ended.answered && ended.endedBy == "user" -> "对方挂断了你的来电"
+            !ended.answered && ended.incoming && ended.endedBy == "user" -> "对方挂断了你的来电"
+            !ended.answered && !ended.incoming && ended.endedBy == "user" -> "对方挂断了你的来电"
             ended.answered && ended.endedBy == "assistant" -> "你已挂断"
             !ended.answered && ended.incoming && ended.endedBy == "assistant" -> "你已取消"
             !ended.answered && !ended.incoming && ended.endedBy == "assistant" -> "你已挂断拒接"
-            ended.endedBy == "timeout" -> "对方长时间没接已取消"
+            ended.endedBy == "timeout" -> "对方长时间不接电话，已自动取消"
             ended.endedBy == "disconnect" -> "通话已断开"
             else -> "通话已结束"
         }
         val who = when {
-            ended.answered && ended.endedBy == "user" -> "她刚刚挂断了你们的$kind"
+            ended.answered && ended.endedBy == "user" -> "对方挂断了你的来电：她刚刚挂断了你们的$kind"
             !ended.answered && ended.incoming && ended.endedBy == "user" ->
-                "她挂断拒接了你打来的${kind}，没有接听"
+                "对方挂断了你的来电：她挂断拒接了你打来的${kind}，没有接听"
             !ended.answered && !ended.incoming && ended.endedBy == "user" ->
-                "她给你打${kind}后在你接听前挂断取消了"
+                "对方挂断了你的来电：她给你打${kind}后在你接听前挂断取消了"
             ended.answered && ended.endedBy == "assistant" -> "你刚刚挂断了你们的$kind"
             !ended.answered && ended.incoming && ended.endedBy == "assistant" ->
                 "你打给她的${kind}在她接听前被你自己挂断取消了"
             !ended.answered && !ended.incoming && ended.endedBy == "assistant" ->
                 "她打给你的${kind}被你在响铃时挂断拒接了，没有接听"
-            ended.endedBy == "timeout" -> "对方长时间没接已取消：你打来的${kind}她犹豫了很久一直没接，等到超时，这通电话已经取消了"
+            ended.endedBy == "timeout" -> "对方长时间不接电话，已自动取消：你打来的${kind}她犹豫了很久一直没接，等到超时，这通电话已经取消了"
             ended.endedBy == "disconnect" -> "你们的${kind}因连接断开结束了"
             else -> "你们的${kind}已经结束了"
         }
         val summary = ended.summaryText.trim().takeIf { it.isNotBlank() }
             ?.let { "聊天框灰字记录是「$it」。" } ?: ""
-        return "\n\n[$headline · 后台静默带入，她看不见这一段] $who，电话已经结束，" +
-            "现在不在通话中。$summary" +
-            "不要假装还在打电话，不要说「我听着呢」这类通话里的话。"
+        return "\n\n[$headline · 后台静默带入，她看不见这一段] $who。" +
+            "语音/视频通话已结束，请用文字回复，禁止再携带情绪标签。" +
+            "刚才那通是${kind}。$summary" +
+            "现在不在通话中，不要假装还在打电话，不要说「我听着呢」这类通话里的话。"
     }
 
     fun ringing(conversationId: String, callId: String, video: Boolean, incoming: Boolean) {
@@ -127,6 +130,10 @@ object ActiveCallContext {
     fun isInCallFor(conversationId: String): Boolean =
         state?.conversationId == conversationId
 
+    /** 这个窗口当前通话的 callId（给通话中途进来的消息打标识用）。 */
+    fun currentCallId(conversationId: String): String? =
+        state?.takeIf { it.conversationId == conversationId }?.callId
+
     fun clear(conversationId: String, callId: String? = null) {
         val current = state ?: return
         if (current.conversationId == conversationId &&
@@ -158,7 +165,8 @@ object ActiveCallContext {
                 "她刚给你打了${kind}，正在响铃等你决定接不接，还没有接通。"
             }
             "\n\n[当前通话状态 · 后台静默带入，她看不见这一段] $ringing" +
-                "不要假装已经在通话里，也不要报通话时长。" + MARKER_NOTE + EMOTION_TAG_HINT
+                "不要假装已经在通话里，也不要报通话时长。" + HANG_UP_TOOL_NOTE +
+                MARKER_NOTE + EMOTION_TAG_HINT
         } else {
             val seconds = ((nowMs - answeredAt) / 1000).coerceAtLeast(0)
             connectedPrompt(
@@ -177,11 +185,18 @@ object ActiveCallContext {
         connectedPrompt(
             video = video,
             incoming = incoming,
+            // PaiVoice 后端协议没有挂断工具，不能承诺他调了就能挂
+            includeHangUpTool = false,
             durationText = "已经接通，通话计时从 00:00 开始" +
                 "（这段状态是接通时带入的，之后通话一直在继续，不要声称只通了 0 秒）",
         )
 
-    private fun connectedPrompt(video: Boolean, incoming: Boolean, durationText: String): String {
+    private fun connectedPrompt(
+        video: Boolean,
+        incoming: Boolean,
+        durationText: String,
+        includeHangUpTool: Boolean = true,
+    ): String {
         val kind = if (video) "视频通话" else "语音通话"
         val direction = if (incoming) "这通电话是你打给她的" else "这通电话是她打给你的"
         val seeing = if (video) {
@@ -196,7 +211,9 @@ object ActiveCallContext {
             "你的回复会被念出来。像真人打电话一样自然回应：短句、口语、一次别说太长，" +
             "不要 markdown、标题、列表、代码块、链接或舞台说明，不要复述这段状态，" +
             "也不要动不动报通话时长；调工具或想事情时可以自然地等一下，查到结果用嘴说清即可，" +
-            "不要念代码。$seeing" + MARKER_NOTE + EMOTION_TAG_HINT
+            "不要念代码。$seeing" +
+            (if (includeHangUpTool) HANG_UP_TOOL_NOTE else "") +
+            MARKER_NOTE + EMOTION_TAG_HINT
     }
 
     /**
@@ -214,24 +231,38 @@ object ActiveCallContext {
         val endedPrompt = endedPromptFor(conversationId)
         if (endedPrompt.isNotBlank()) {
             return endedPrompt + MARKER_NOTE +
-                "情绪标签（[softly]、[whispers]、[happy] 等英文方括号标签）只在通话里" +
-                "给语音合成用，打字回复绝对不要带，不要模仿历史通话回复里的标签写法。"
+                "再提醒一次：语音/视频通话已结束，请用文字回复，禁止再携带情绪标签。" +
+                "情绪标签只在通话里给语音合成用，不要模仿历史通话回复里的标签写法。"
         }
         if (!hasRecentVoiceCall) return ""
         return "\n\n[通话已结束 · 后台静默带入，她看不见这一段] " +
+            "语音/视频通话已结束，请用文字回复，禁止再携带情绪标签。" +
             "现在不在通话中，之前的电话已经挂断结束了（谁挂的见上面的通话记录；" +
             "如果通话记录还没出现，就是刚刚挂断）。现在是打字聊天：" +
             "不要假装还在打电话，不要说「我听着呢」这类通话里的话。" +
             MARKER_NOTE +
-            "情绪标签（[softly]、[whispers]、[happy] 等英文方括号标签）只在通话里" +
-            "给语音合成用，打字回复绝对不要带，不要模仿历史通话回复里的标签写法。"
+            "情绪标签只在通话里给语音合成用，不要模仿历史通话回复里的标签写法。"
     }
+
+    /**
+     * 主动挂断工具说明：他有 request_voice_call 主动打电话，
+     * 也要有 end_voice_call 主动挂断，不然只有她挂断才有触发，
+     * 他自己想挂时只在文字里说「我挂了」电话根本没挂、也不知道自己挂了。
+     */
+    private const val HANG_UP_TOOL_NOTE =
+        "你有主动挂断工具 end_voice_call：想结束通话、不想聊了、该挂了时，" +
+            "先自然说一句告别或说明，然后必须调用 end_voice_call 工具真正挂断，" +
+            "不要只在文字里说「我挂了」却不调工具（那样电话不会挂）。" +
+            "调用后电话立即结束，她会看到「对方已挂断」，后台会明确告诉你" +
+            "「你已挂断」并让你在聊天里留一句话，你就知道是自己挂的了。"
 
     /** 通话原文标识的说明：进上下文时每条通话消息都带这个前缀。 */
     private const val MARKER_NOTE =
         "历史里带「[通话中·她说的话]」标识的是她在通话里说的话，" +
             "带「[通话中·你说的话]」标识的是你在通话里说的话；" +
-            "没有标识的是打字聊天。标识是后台加的，她看不见，不要在回复里写这种标识。"
+            "没有标识的是打字聊天。标识是后台加的，她看不见，" +
+            "你的回复里绝对不要写这种标识（不要以「[通话中·你说的话]」开头），" +
+            "写了会被念出来。"
 
     /**
      * 情绪标签说明（完整清单，源自她给的《语音情感标签完整指南》）：
@@ -261,8 +292,9 @@ object ActiveCallContext {
             "【节奏控制】[pause]/[pauses] 停顿（话到嘴边、转折前）、[hesitates] 犹豫（不确定要不要说）、" +
             "[stammers] 结巴（紧张、害羞）、[rushed] 急促（着急、紧张）、[drawn out] 拖长（撒娇、慵懒）、" +
             "[slowly] 慢慢说（哄睡、安抚）、[beginning to speak] 刚开口（欲言又止）、[interrupting] 打断（急着说）。" +
-            "【用法】每一句至少带一个标签，放在句首或它要影响的那句话前面，" +
-            "情绪变化、停顿和身体反应处再加；同一句不要堆超过两三个。情绪要渐变滑动、不要跳，" +
+            "【用法】一句话可以带多个标签，不是只能带一个：每一句至少带一个，" +
+            "句首定情绪、句中情绪变化/停顿/身体反应处再加，通常一句两三个、" +
+            "最多不要超过三四个，不要只在句首孤零零放一个就整句不变。情绪要渐变滑动、不要跳，" +
             "如 [serious]你知不知道几点了。[pauses][softly]算了，过来。[whispers]下次别这样了。" +
             "结巴加停顿是紧张感，如 [stammers]我、我不是……[pauses][quietly]我想说的是……[softly]我喜欢你。" +
             "身体反应穿插在话中间，如 [softly]今天累了吧。[sigh]你总是不跟我说。[whispers]过来，让我看看。" +

@@ -54,7 +54,7 @@ class CallFloatingBubbleService : Service() {
         const val EXTRA_CONVERSATION_ID = "conversation_id"
         const val EXTRA_STARTED_AT_MS = "started_at_ms"
         private const val FOREGROUND_NOTIF_ID = 20004
-        private const val CLICK_THRESHOLD_PX = 16f
+        private const val CLICK_THRESHOLD_DP = 10
         private const val PREFS = "call_bubble_pos"
 
         fun show(context: Context, conversationId: String, startedAtMs: Long) {
@@ -92,7 +92,32 @@ class CallFloatingBubbleService : Service() {
     private val tickRunnable = object : Runnable {
         override fun run() {
             updateDurationText()
+            // 应用内有顶部通话条，悬浮球只在切出应用时露，别两个叠在一起
+            updateBubbleVisibility(VoiceCallService.callPageVisible.value)
             handler.postDelayed(this, 500)
+        }
+    }
+
+    private fun updateBubbleVisibility(pageVisible: Boolean) {
+        val view = bubbleView ?: return
+        view.visibility = if (pageVisible || isAppInForeground()) {
+            View.GONE
+        } else {
+            View.VISIBLE
+        }
+    }
+
+    private fun isAppInForeground(): Boolean {
+        return try {
+            val manager = getSystemService(Context.ACTIVITY_SERVICE)
+                as android.app.ActivityManager
+            manager.runningAppProcesses?.any {
+                it.pid == android.os.Process.myPid() &&
+                    it.importance ==
+                    android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+            } == true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -109,7 +134,7 @@ class CallFloatingBubbleService : Service() {
                     if (active == null) {
                         stopSelf()
                     } else {
-                        bubbleView?.visibility = if (pageVisible) View.GONE else View.VISIBLE
+                        updateBubbleVisibility(pageVisible)
                     }
                 }
         }
@@ -132,6 +157,7 @@ class CallFloatingBubbleService : Service() {
         }
 
         if (bubbleView == null) showBubble()
+        updateBubbleVisibility(VoiceCallService.callPageVisible.value)
         updateDurationText()
         handler.removeCallbacks(tickRunnable)
         handler.post(tickRunnable)
@@ -277,7 +303,7 @@ class CallFloatingBubbleService : Service() {
                     velocityTracker?.addMovement(event)
                     val dx = event.rawX - initialTouchX
                     val dy = event.rawY - initialTouchY
-                    if (abs(dx) > CLICK_THRESHOLD_PX || abs(dy) > CLICK_THRESHOLD_PX) {
+                    if (abs(dx) > dp(CLICK_THRESHOLD_DP) || abs(dy) > dp(CLICK_THRESHOLD_DP)) {
                         isDragging = true
                     }
                     if (isDragging) {

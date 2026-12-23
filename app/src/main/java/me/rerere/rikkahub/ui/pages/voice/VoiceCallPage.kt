@@ -66,6 +66,7 @@ import coil3.compose.AsyncImage
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.service.VoiceCallService
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionCamera
+import me.rerere.rikkahub.ui.components.ui.permission.PermissionPostNotifications
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionRecordAudio
 import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
@@ -100,6 +101,7 @@ fun VoiceCallPage(
     var boundService by remember { mutableStateOf<VoiceCallService?>(null) }
     val asrPermission = rememberPermissionState(PermissionRecordAudio)
     val cameraPermission = rememberPermissionState(PermissionCamera)
+    val notificationPermission = rememberPermissionState(PermissionPostNotifications)
     val activeConversationId by VoiceCallService.activeConversationId
         .collectAsStateWithLifecycle()
     // 已有别的窗口在通话：本页不能绑上他的通话界面、更不能挂断别人的通话
@@ -171,6 +173,13 @@ fun VoiceCallPage(
             !cameraPermission.allRequiredPermissionsGranted
         ) {
             cameraPermission.requestPermissions()
+        }
+        // 通知权限：Eli 主动来电时后台全屏通知要用，麦克风之后再补要
+        if (asrPermission.allRequiredPermissionsGranted &&
+            android.os.Build.VERSION.SDK_INT >= 33 &&
+            !notificationPermission.allRequiredPermissionsGranted
+        ) {
+            notificationPermission.requestPermissions()
         }
     }
     
@@ -377,13 +386,16 @@ fun VoiceCallPage(
             CallingWaitScreen(
                 assistantName = assistantName,
                 assistantAvatar = assistantAvatar,
+                ringingStartedAtMs = uiState.ringingStartedAtMs,
                 onCancel = { hangUpAndBack() }
             )
             return@Box
         }
 
         Column(
-            modifier = Modifier.fillMaxSize(),
+            // imePadding 加在外层：键盘弹起整列上移，打字框贴键盘、
+            // 底部按钮不被键盘盖住悬空
+            modifier = Modifier.fillMaxSize().imePadding(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // 顶部（通话中参考图）：名字 / 状态（在想…·听你说）/ 计时，接通起实时增加
@@ -517,11 +529,12 @@ fun VoiceCallPage(
             // 她翻上去看旧字幕时新一句不把她拽回去
             // （旧写法用 isScrollInProgress 标记，自动滚动本身也会触发它）
             LaunchedEffect(visibleDialogue.size, assistantDisplayText) {
-                if (visibleDialogue.isNotEmpty()) {
-                    val info = dialogueListState.layoutInfo
+                val info = dialogueListState.layoutInfo
+                if (info.totalItemsCount > 0) {
                     val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                    if (info.totalItemsCount == 0 || lastVisible >= info.totalItemsCount - 2) {
-                        dialogueListState.animateScrollToItem(visibleDialogue.size - 1)
+                    if (lastVisible >= info.totalItemsCount - 2) {
+                        // 滚到真正的最后一项（含流式中的那句），不是上一句
+                        dialogueListState.animateScrollToItem(info.totalItemsCount - 1)
                     }
                 }
             }
@@ -553,9 +566,11 @@ fun VoiceCallPage(
                      uiState.status == VoiceCallStatus.Speaking)
                 ) {
                     item {
-                        val mono = uiState.assistantText.trim().let {
-                            it.startsWith("[独白]") || it.startsWith("【独白】")
-                        }
+                        val mono = uiState.assistantText.trim()
+                            .replace(Regex("^\\[[A-Za-z][A-Za-z ]*\\]\\s*"), "")
+                            .let {
+                                it.startsWith("[独白]") || it.startsWith("【独白】")
+                            }
                         DialogueBubble(
                             DialogueLine("assistant", uiState.assistantText, isMonologue = mono)
                         )
@@ -590,7 +605,6 @@ fun VoiceCallPage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .imePadding()
                 ) {
                     OutlinedTextField(
                         value = typedText,
@@ -653,9 +667,12 @@ fun VoiceCallPage(
 
             // 底部按钮（通话中参考图 + 免提）：打开相机 / 说话·静音 / 免提 / 红挂断
             Row(
-                horizontalArrangement = Arrangement.spacedBy(28.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(bottom = 36.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 36.dp)
             ) {
                 CallBtn(
                     HugeIcons.Camera01,
@@ -860,13 +877,17 @@ private fun imageProxyToJpeg(image: ImageProxy): ByteArray? {
  * 她自己说/打的字原样显示。原文仍在上下文与通话记录中，不在这里改动。
  */
 private fun dialogueDisplayText(line: DialogueLine): String {
-    val withoutMonologue = line.text
+    val withoutMonologue = line.text.trimStart()
         .removePrefix("[独白]")
         .removePrefix("【独白】")
     return if (line.speaker == "user") {
         withoutMonologue.trim()
     } else {
-        cleanCallDisplayText(withoutMonologue)
+        // 情绪标签在独白前缀前面时，clean 后再剥一次，别把 [独白] 露给她看
+        cleanCallDisplayText(withoutMonologue).trimStart()
+            .removePrefix("[独白]")
+            .removePrefix("【独白】")
+            .trim()
     }
 }
 

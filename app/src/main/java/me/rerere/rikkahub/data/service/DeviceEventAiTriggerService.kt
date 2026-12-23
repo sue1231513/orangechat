@@ -42,11 +42,9 @@ import org.koin.core.context.GlobalContext
 private const val TAG = "DeviceEventAiTrigger"
 
 /**
- * 激进模式常驻前台服务：
- * - 监听亮屏/锁屏（ACTION_SCREEN_ON / ACTION_SCREEN_OFF 动态广播）
- * - 每 3 秒轮询 UsageStatsManager.queryEvents 检测应用切换/回桌面
- * - 收到事件后按用户设置的秒数防抖（批量收集），默认 30 秒，限流检查后触发 AI 思考
- * - AI 思考复用 ProactiveMessageTriggerService 的核心逻辑
+ * 激进模式（已取消）：消息动向不再推送，设备事件不再触发 AI。
+ * 改成她一分钟没回话时自动触发他调 realtime_query 查岗（见 ChatService）。
+ * 本服务保留类与入口做兼容，启动即停，不再监听/轮询/触发。
  */
 class DeviceEventAiTriggerService : Service() {
 
@@ -57,27 +55,9 @@ class DeviceEventAiTriggerService : Service() {
         private const val DEFAULT_DEBOUNCE_DELAY_MS = 30_000L
 
         fun startIfEnabled(context: Context) {
-            try {
-                CoroutineScope(Dispatchers.IO).launch {
-                    val settingsStore = GlobalContext.get().get<SettingsStore>()
-                    val settings = settingsStore.settingsFlowRaw.first()
-                    val proactiveSetting = settings.proactiveMessageSetting
-                    // 激进模式可以独立工作，不需要主动消息开关
-                    if (proactiveSetting.aggressiveModeEnabled) {
-                        val intent = Intent(context, DeviceEventAiTriggerService::class.java)
-                        try {
-                            context.startForegroundService(intent)
-                            Log.d(TAG, "startIfEnabled: started foreground service")
-                        } catch (e: Exception) {
-                            Log.e(TAG, "startIfEnabled: startForegroundService failed", e)
-                        }
-                    } else {
-                        Log.d(TAG, "startIfEnabled: conditions not met, skip")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "startIfEnabled: failed", e)
-            }
+            // 消息动向已取消推送：激进模式不再启动
+            Log.d(TAG, "startIfEnabled: movement push cancelled, skip")
+            stop(context)
         }
 
         fun stop(context: Context) {
@@ -119,6 +99,8 @@ class DeviceEventAiTriggerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // 动向推送已取消：不注册广播、不轮询，onStartCommand 里直接停
+        if (true) return
         try {
             // 注册亮屏/锁屏广播
             val receiver = object : BroadcastReceiver() {
@@ -161,7 +143,8 @@ class DeviceEventAiTriggerService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "onStartCommand: startForeground failed", e)
         }
-        return START_STICKY
+        stopSelf()
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -295,6 +278,9 @@ class DeviceEventAiTriggerService : Service() {
     }
 
     private suspend fun triggerAiThinking() {
+        // 消息动向已取消推送：设备事件永不触发 AI
+        eventBufferMutex.withLock { eventBuffer.clear() }
+        return
         try {
             val settingsStore = GlobalContext.get().get<SettingsStore>()
             val settings = settingsStore.settingsFlowRaw.first()
@@ -351,12 +337,7 @@ class DeviceEventAiTriggerService : Service() {
         }
     }
 
-    /**
-     * 激进推送只推一条动向：她刚打开了什么/回桌面/亮屏锁屏，
-     * 不列先后打开的一串软件，更不带显示内容。
-     * 这里只产出流程短语（不带「她刚」前缀），由 ProactiveMessageTriggerService
-     * 拼进 RealtimeInjection.aggressiveSummaryBlock（与动向队列共用，一次一条）。
-     */
+    /** 旧激进模式事件短语（动向推送已取消，不再使用，保留防引用断裂）。 */
     private fun buildEventContext(events: List<DeviceEvent>): String {
         val event = events.firstOrNull() ?: return ""
         return when (event.type) {
@@ -392,7 +373,7 @@ class DeviceEventAiTriggerService : Service() {
         return NotificationCompat.Builder(this, DEVICE_EVENT_NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.small_icon)
             .setContentTitle("激进模式运行中")
-            .setContentText("AI 正在感知你的手机动向")
+            .setContentText("动向推送已取消")
             .setContentIntent(launchPendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

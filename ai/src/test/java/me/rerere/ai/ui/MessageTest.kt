@@ -741,7 +741,7 @@ class MessageTest {
         assertTrue(system.contains("base prompt"))
         assertTrue(system.contains("语音通话 03:24"))
         assertTrue(system.contains("她挂断的"))
-        assertTrue(system.contains("对方已挂断"))
+        assertTrue(system.contains("对方挂断了你的来电"))
         assertTrue(system.contains("不是她新说的话"))
     }
 
@@ -753,7 +753,8 @@ class MessageTest {
         )
         val text = grey.voiceCallSummaryContextText()
         assertTrue(text!!.contains("语音通话 03:24"))
-        assertTrue(text.contains("对方已挂断"))
+        assertTrue(text.contains("对方挂断了你的来电"))
+        assertTrue(text.contains("已结束，请用文字回复，禁止再携带情绪标签"))
         // 普通系统提示不误认
         val normal = UIMessage.system("语音通话时要温柔一点")
         assertEquals(null, normal.voiceCallSummaryContextText())
@@ -794,6 +795,24 @@ class MessageTest {
         assertEquals(
             "[通话中·她说的话] 哥哥你听得见吗",
             hers.withVoiceCallContextMarker().withVoiceCallContextMarker().toText(),
+        )
+    }
+
+    @Test
+    fun `voice call greeting showInChat is visible but still marked in context`() {
+        val greeting = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("[softly]宝宝，接通了")),
+            annotations = listOf(
+                UIMessageAnnotation.VoiceCall("call-1", showInChat = true)
+            ),
+        )
+        // 聊天框显示（不隐藏），进上下文仍带通话标识
+        assertEquals(false, greeting.isVoiceCallHidden)
+        assertEquals(true, greeting.isVoiceCallMessage)
+        assertEquals(
+            "[通话中·你说的话] [softly]宝宝，接通了",
+            greeting.withVoiceCallContextMarker().toText(),
         )
     }
 

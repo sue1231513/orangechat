@@ -395,15 +395,15 @@ class RikkaAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 实时信息注入记录（被动线）：
+     * 实时记录（只落盘、不推送；他查岗时调 realtime_query 自己查）：
      * - 软件开关：前台变化记一条；回桌面只记「系统桌面」，不列图标。
      * - 聊天内容：只取当前软件当前窗口（带窗口标题即备注名）；打字只留停顿后的最终文本，
      *   输入法以自己包名发的打字事件也归到当前前台应用，不被包名过滤掉；
      *   快照只读活动窗口且包名须与当前软件一致，不读其他窗口/悬浮层。
      *   微信（com.tencent.mm）特别处理：切进来立刻快照、之后更勤快照，
      *   并节流截图识字补无障碍读不到的聊天文字（见 maybeOcrWeChat）。
-     * - 切回橘瓣：不留存橘瓣内容，清掉待落盘的打字与快照去重状态，
-     *   并让注入侧丢弃切回前的聊天快照留存（记录文件保留供 realtime_query 查）。
+     * - 切回橘瓣：不留存橘瓣内容，清掉待落盘的打字与快照去重状态
+     *   （记录文件保留供 realtime_query 查）。
      * - 加速器/VPN 类不记。密码框不记。
      */
     private fun recordRealtime(event: AccessibilityEvent?) {
@@ -471,9 +471,8 @@ class RikkaAccessibilityService : AccessibilityService() {
                     lastWindowTitle = title
                     seenTexts.clear()
                     cancelPendingOcr()
-                    // 只直播不落盘：通话中换页面/换聊天窗口 Eli 当下知道，
-                    // 普通聊天注入不带这种细碎动向
-                    me.rerere.rikkahub.realtime.RealtimeInjection.emitLive(
+                    // 换窗口落盘记录（不推送）：查岗时他能查到她换到哪个窗口
+                    me.rerere.rikkahub.realtime.RealtimeInjection.record(
                         me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH,
                         appLabel, title,
                         "在${appLabel}打开了「$title」窗口"

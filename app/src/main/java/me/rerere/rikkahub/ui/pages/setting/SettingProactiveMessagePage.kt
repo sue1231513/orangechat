@@ -255,25 +255,19 @@ fun SettingProactiveMessagePage(vm: SettingVM = koinInject()) {
                     item(
                         headlineContent = { Text("激进模式") },
                         supportingContent = {
-                            Text("开启后，每次手机切换应用、开屏锁屏、回到桌面都会触发 AI 思考。AI 会根据用户的手机动向自主决定是否主动发消息或切屏。\n\n可以独立开启，不需要同时开启主动消息。\n\n这是一个常驻前台服务，会持续小幅耗电。需要开启使用情况访问权限。\n\nAI 大多数时候会选择 [PASS] 跳过，只在觉得有话要说时才会发消息。")
+                            Text("消息动向已取消推送，激进模式不再触发 AI。\n\n现在改成：他回复后你一分钟没回话，自动触发他调用实时查询工具查岗，看你在干什么再找你。")
                         },
                         trailingContent = {
+                            // 动向推送已取消：开关不可再开，查岗是自动触发的
                             Switch(
-                                checked = settings.proactiveMessageSetting.aggressiveModeEnabled,
-                                onCheckedChange = { enabled ->
-                                    if (enabled) {
-                                        showAggressiveRiskDialog = true
-                                    } else {
-                                        val newSetting = settings.proactiveMessageSetting.copy(aggressiveModeEnabled = false)
-                                        vm.updateSettings(settings.copy(proactiveMessageSetting = newSetting))
-                                        me.rerere.rikkahub.data.service.DeviceEventAiTriggerService.stop(context)
-                                    }
-                                }
+                                checked = false,
+                                enabled = false,
+                                onCheckedChange = {},
                             )
                         }
                     )
                     // 最小间隔设置（仅当激进模式开启时显示）
-                    if (settings.proactiveMessageSetting.aggressiveModeEnabled) {
+                    if (false) {
                         item(
                             headlineContent = { Text("激进模式最小间隔 (秒)") },
                             supportingContent = {

@@ -23,7 +23,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,6 +84,41 @@ fun SettingPaiVoicePage() {
     // 任何一处改动都撤掉「已保存」提示，避免误以为改完就存了。
     fun touched() {
         savedHint = false
+    }
+
+    // 离开页面自动保存：填了钥匙忘了点保存就返回，不再白填。
+    // 地址格式明显写错时不覆盖之前存好的。
+    val latestConfig by rememberUpdatedState(
+        PaiVoiceConfig(
+            url = url,
+            token = token,
+            allowSelfSignedCert = allowSelfSigned,
+            asrProvider = asrProvider,
+            asrUrl = asrUrl,
+            asrApiKey = asrApiKey,
+            asrModel = asrModel,
+            ttsUrl = ttsUrl,
+            ttsApiKey = ttsApiKey,
+            ttsVoiceId = ttsVoiceId,
+            ttsModel = ttsModel,
+            ttsStability = ttsStability,
+            ttsSimilarityBoost = ttsSimilarityBoost,
+            ttsStyle = ttsStyle,
+            ttsSpeed = ttsSpeed,
+            ttsUseSpeakerBoost = ttsUseSpeakerBoost,
+        )
+    )
+    DisposableEffect(Unit) {
+        onDispose {
+            val cfg = latestConfig
+            val trimmedUrl = cfg.url.trim()
+            if (trimmedUrl.isEmpty() ||
+                trimmedUrl.startsWith("ws://") ||
+                trimmedUrl.startsWith("wss://")
+            ) {
+                PaiVoiceConfig.save(context, cfg)
+            }
+        }
     }
 
     Scaffold(
@@ -322,6 +359,40 @@ fun SettingPaiVoicePage() {
                 Switch(
                     checked = ttsUseSpeakerBoost,
                     onCheckedChange = { ttsUseSpeakerBoost = it; touched() },
+                )
+            }
+
+            // ------------------------------------------------ 通话悬浮球
+            SectionTitle("通话悬浮球")
+            Text(
+                text = "通话中切去别的软件时，屏幕上会挂一个可拖动的悬浮球显示通话时长，" +
+                    "点它回通话界面。需要系统「显示在其他应用上层」权限，没给悬浮球不会出现。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M &&
+                !android.provider.Settings.canDrawOverlays(context)
+            ) {
+                Button(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                android.content.Intent(
+                                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    android.net.Uri.parse("package:" + context.packageName),
+                                )
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("去开启悬浮窗权限")
+                }
+            } else {
+                Text(
+                    text = "悬浮窗权限已开启。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
                 )
             }
 
