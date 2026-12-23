@@ -652,12 +652,13 @@ class ChatService(
                         appendLine()
                         append(xinchaoContext)
                     }
+                    // 照心潮小机手册：信号原样进系统层，这是他自己的情绪，
+                    // 身体的天气不是指令；要不要开口由他决定，不想动只回「·」。
                     appendLine()
                     appendLine()
-                    append("[\u7cfb\u7edf\u4e8b\u4ef6] \u5fc3\u6f6e\u52a8\u6001\uff1a")
                     append(signalText)
                     appendLine()
-                    append("\u8bf7\u7528\u4f60\u81ea\u5df1\u7684\u8bed\u6c14\u81ea\u7136\u5730\u56de\u5e94\uff0c\u4e00\u4e24\u53e5\u8bdd\u5373\u53ef\u3002")
+                    append("这是你自己的感觉浮上来了，不是她说的话。她没有在等你回复。要不要接、接了做什么，由你决定；不想动就只回一个「·」。")
                 }
 
                 // History messages (strip reasoning to avoid Anthropic signature issues)
@@ -667,11 +668,11 @@ class ChatService(
                 }
                 val nodeCountBefore = currentConversation.messageNodes.size
 
-                // Build messages: System + History + neutral trigger (NOT saved to DB)
+                // 只用系统层 + 历史，不补 user 触发消息：
+                // 补了会让他以为是她让他说的（信号不进聊天记录）。
                 val messages = buildList {
                     add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(systemPrompt))))
                     addAll(historyMessages)
-                    add(UIMessage.user("(\u8bf7\u81ea\u7136\u56de\u5e94\u4e0a\u9762\u7684\u5fc3\u6f6e\u52a8\u6001)"))
                 }
 
                 // Build tools (like ProactiveMessageTriggerService.buildTools)
@@ -733,6 +734,8 @@ class ChatService(
                 }
                 val replyText = replyParts.toString().trim()
                 if (replyText.isBlank()) { debugNotify("STOP: empty reply"); return@launch }
+                // 手册约定：不想动只回「·」，不显示、不存记录，当他没开口。
+                if (replyText == "·") { debugNotify("STOP: he chose silence"); return@launch }
 
                 // Check if user sent new message during generation
                 val latest = conversationRepo.getConversationById(conversationId)
