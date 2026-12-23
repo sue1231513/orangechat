@@ -224,8 +224,8 @@ class PaiVoiceClient(
                 }
             })
         } catch (e: Exception) {
-            webSocket = null
             listener.onError("PaiVoice 连接失败：${e.message}")
+            null
         }
     }
 

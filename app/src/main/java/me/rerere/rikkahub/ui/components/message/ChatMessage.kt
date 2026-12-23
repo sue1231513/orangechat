@@ -742,6 +742,12 @@ private fun MessagePartsBlock(
                                         )
                                     }
                                 }
+                                is UIMessageAnnotation.VoiceCall -> {
+                                    // 通话原文标记：聊天框不显示引用
+                                }
+                                is UIMessageAnnotation.VoiceCallSummary -> {
+                                    // 通话条由通话条组件显示，这里不显示引用
+                                }
                             }
                         }
                     }

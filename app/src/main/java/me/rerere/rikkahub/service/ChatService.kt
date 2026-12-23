@@ -708,12 +708,12 @@ class ChatService(
             )
             val reply = result.choices[0].message?.toText()?.trim().orEmpty()
             val accept = when {
-                reply.contains("\"accept\"\s*:\s*true".toRegex()) -> true
-                reply.contains("\"accept\"\s*:\s*false".toRegex()) -> false
+                reply.contains("\"accept\"\\s*:\\s*true".toRegex()) -> true
+                reply.contains("\"accept\"\\s*:\\s*false".toRegex()) -> false
                 reply.contains("不接") || reply.contains("拒绝") -> false
                 else -> true
             }
-            val message = "\"message\"\s*:\s*\"([^\"]*)\"".toRegex()
+            val message = "\"message\"\\s*:\\s*\"([^\"]*)\"".toRegex()
                 .find(reply)?.groupValues?.getOrNull(1)?.trim().orEmpty()
             VoiceCallAnswerDecision(accept, message)
         } catch (e: kotlinx.coroutines.CancellationException) {
