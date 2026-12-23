@@ -217,12 +217,12 @@ object RealtimeInjection {
         val flow = when {
             lastSwitch != null && lastChat != null -> {
                 val where = if (lastChat.title.isNotBlank()) "「${lastChat.title}」窗口" else "里面"
-                "${lastSwitch.text}，正在$where聊天"
+                "${lastSwitch.text}，正在${where}聊天"
             }
             lastSwitch != null -> lastSwitch.text
             lastChat != null -> {
                 val where = if (lastChat.title.isNotBlank()) "「${lastChat.title}」窗口" else "里面"
-                "在${lastChat.app}的$where聊天"
+                "在${lastChat.app}的${where}聊天"
             }
             else -> fallbackFlow.trim().removeSuffix("。")
         }
