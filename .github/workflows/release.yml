@@ -27,14 +27,24 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Build web UI
+          cache: 'npm'
+      - name: Enable corepack and install pnpm
         run: |
           corepack enable pnpm
+          pnpm --version
           cd web-ui
           pnpm install --frozen-lockfile
-          pnpm build
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-cache-${{ runner.os }}-${{ hashFiles('**/*.gradle*') }}
       - name: Gradle Build Debug
-        run: ./gradlew assembleDebug
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
