@@ -239,7 +239,9 @@ fun SettingPaiVoicePage() {
             // ------------------------------------------------ TTS
             SectionTitle("TTS 语音合成（ElevenLabs）")
             Text(
-                text = "把回复读出声。声音 ID 在 ElevenLabs 的 Voices 页面里复制。",
+                text = "把回复读出声。声音 ID 在 ElevenLabs 的 Voices 页面里复制。" +
+                    "情绪标签只有 eleven_v4_turbo / eleven_v4 / eleven_v3 能演出来；" +
+                    "v4 没有语速参数，语速靠本地播放速度实现，照样有效。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

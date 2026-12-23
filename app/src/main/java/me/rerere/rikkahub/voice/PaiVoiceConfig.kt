@@ -63,7 +63,9 @@ data class PaiVoiceConfig(
 
         // TTS（ElevenLabs）默认接口地址和模型。
         const val TTS_DEFAULT_URL = "https://api.elevenlabs.io"
-        const val TTS_DEFAULT_MODEL = "eleven_flash_v2_5"
+        // 通话要演情绪标签，默认就用支持标签的 v4 Turbo；
+        // flash/multilingual 不演标签。
+        const val TTS_DEFAULT_MODEL = "eleven_v4_turbo"
 
         /** 切换 ASR 提供商时自动填的默认地址；自定义没有默认，返回空串。 */
         fun asrDefaultUrl(provider: String): String = when (provider) {

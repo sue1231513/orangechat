@@ -69,11 +69,16 @@ fun rememberCustomTtsState(): CustomTtsState {
 suspend fun createCustomTtsState(
     context: Context,
     settingsStore: SettingsStore,
+    overrideProvider: TTSProviderSetting? = null,
 ): CustomTtsState {
     val ttsState = CustomTtsStateImpl(context.applicationContext, settingsStore)
     try {
-        val settings = settingsStore.settingsFlow.first()
-        ttsState.updateProvider(settings.getSelectedTTSProvider())
+        if (overrideProvider != null) {
+            ttsState.updateProvider(overrideProvider)
+        } else {
+            val settings = settingsStore.settingsFlow.first()
+            ttsState.updateProvider(settings.getSelectedTTSProvider())
+        }
     } catch (e: Exception) {
         Log.e("CreateCustomTtsState", "初始化 TTS provider 失败", e)
     }
@@ -95,6 +100,7 @@ interface CustomTtsState {
     fun skipNext()
     fun fastForward(ms: Long = 5_000)
     fun setSpeed(speed: Float)
+    fun updateProvider(provider: TTSProviderSetting?)
     fun cleanup()
 
     /**
@@ -124,7 +130,7 @@ internal class CustomTtsStateImpl(
     override val totalChunks: StateFlow<Int> get() = controller.totalChunks
     override val playbackState: StateFlow<PlaybackState> get() = controller.playbackState
 
-    fun updateProvider(provider: TTSProviderSetting?) {
+    override fun updateProvider(provider: TTSProviderSetting?) {
         controller.setProvider(provider)
     }
 

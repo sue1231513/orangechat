@@ -413,13 +413,13 @@ class VoiceCallManager(
         updateState { it.copy(isSpeaking = true, isThinking = false) }
 
         // 流式分句 → 整句自动触发 TTS（通过 splitter 的回调）；
-        // 没凑满整句的尾巴先留在分句器里，停顿 600ms 没新 chunk 再补播，
+        // 没凑满整句的尾巴先留在分句器里，停顿 1200ms 没新 chunk 再补播，
         // 这样碎片合并成整句合成，句间不再逐片等合成、尾句也不丢
         splitter.feed(cleanText)
         flushJob?.cancel()
         val gen = generation
         flushJob = scope.launch {
-            delay(600)
+            delay(1200)
             if (_state.value.isActive && gen == currentGeneration) splitter.flush()
         }
         debugNotify(

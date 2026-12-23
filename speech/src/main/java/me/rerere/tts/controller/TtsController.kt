@@ -102,6 +102,16 @@ class TtsController(
     fun setProvider(provider: TTSProviderSetting?) {
         currentProvider = provider
         _isAvailable.update { provider != null }
+        // ElevenLabs v3/v4 不支持 voice_settings.speed（填了静默忽略），
+        // 且带标签时旧模型会被自动改走 v4，合成侧语速靠不住。
+        // 统一用本地播放速度实现设置页语速（ExoPlayer 变速保音调），
+        // 合成请求里不再带 speed，避免双重加速。
+        val playbackSpeed = if (provider is TTSProviderSetting.ElevenLabs) {
+            provider.speed.coerceIn(0.7f, 1.2f)
+        } else {
+            1.0f
+        }
+        audio.setSpeed(playbackSpeed)
         if (provider == null) stop()
     }
 

@@ -47,6 +47,7 @@ import me.rerere.rikkahub.voice.CallHistoryLine
 import me.rerere.rikkahub.voice.CallHistoryStore
 import me.rerere.rikkahub.voice.CallRecord
 import me.rerere.rikkahub.voice.CallRecorder
+import me.rerere.tts.provider.TTSProviderSetting
 
 private const val TAG = "VoiceCallService"
 
@@ -171,7 +172,11 @@ class VoiceCallService : Service(), KoinComponent {
         Log.d(TAG, "Service创建")
         serviceScope.launch {
             try {
-                customTtsState = createCustomTtsState(this@VoiceCallService, settingsStore)
+                customTtsState = createCustomTtsState(
+                    this@VoiceCallService,
+                    settingsStore,
+                    overrideProvider = callTtsProvider(),
+                )
                 // 通话可能已先启动（initVoiceManager 时 TTS 还没创建完），补接入
                 customTtsState?.let { voiceManager?.attachTts(it) }
                 dbg("TTS_INIT", "customTtsState created OK available=" + customTtsState?.isAvailable?.value)
@@ -828,8 +833,53 @@ class VoiceCallService : Service(), KoinComponent {
     }
     
     // ========== 初始化模块 ==========
-    
+
+    /**
+     * 本地通话（百炼 ASR）实际朗读用的 TTS 配置。
+     *
+     * 之前这里走橘瓣全局选中的 TTS provider，单独「语音通话设置」页里
+     * 填的 ElevenLabs 模型/声音/语速/稳定性全被忽略：她在那页选了
+     * eleven_v4_turbo、调了语速，通话却还在用全局的旧模型，
+     * 情绪标签自然读不出来、语速也不变。现在只要那页填了钥匙和声音 ID，
+     * 本地通话就用那页的配置；没填才回退全局 provider。
+     */
+    private fun callTtsProvider(): TTSProviderSetting.ElevenLabs? {
+        val config = PaiVoiceConfig.load(this)
+        if (config.ttsApiKey.isBlank() || config.ttsVoiceId.isBlank()) return null
+        // 设置页地址默认 https://api.elevenlabs.io（无 /v1），
+        // provider 拼的是 {base}/text-to-dialogue，需要补 /v1；
+        // 自定义代理地址已带路径时原样用。
+        var baseUrl = config.ttsUrl.trim().trimEnd('/')
+            .removeSuffix("/text-to-speech")
+            .removeSuffix("/text-to-dialogue")
+        if (!baseUrl.endsWith("/v1")) {
+            val afterScheme = baseUrl.substringAfter("://", baseUrl)
+            if (!afterScheme.contains('/')) baseUrl = "$baseUrl/v1"
+        }
+        val provider = TTSProviderSetting.ElevenLabs(
+            name = "通话 ElevenLabs",
+            apiKey = config.ttsApiKey,
+            baseUrl = baseUrl,
+            voiceId = config.ttsVoiceId,
+            modelId = config.ttsModel,
+            stability = config.ttsStability,
+            similarityBoost = config.ttsSimilarityBoost,
+            speed = config.ttsSpeed,
+            style = config.ttsStyle,
+            useSpeakerBoost = config.ttsUseSpeakerBoost,
+        )
+        dbg(
+            "TTS_CONFIG",
+            "model=" + provider.modelId + " speed=" + provider.speed +
+                " stability=" + provider.stability
+        )
+        return provider
+    }
+
     private fun initVoiceManager() {
+        // 每次通话刷新一遍：设置页刚改的模型/语速立刻生效，
+        // 不用等 Service 重建。没填单独配置时保持全局 provider 不动。
+        callTtsProvider()?.let { customTtsState?.updateProvider(it) }
         voiceManager = VoiceCallManager(
             context = this,
             scope = serviceScope,
