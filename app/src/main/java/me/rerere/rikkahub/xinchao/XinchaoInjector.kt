@@ -78,7 +78,7 @@ object XinchaoInjector {
                 if (ctx.isNotBlank()) {
                     Log.d(TAG, "Context fetched: ${ctx.take(80)}...")
                     // 标题下动态标签：真实格式 当前驱力：想她、想黏着她…=0.891；…
-                    val dm = Regex("当前驱力[：:]\s*([^；;]+)").find(ctx)
+                    val dm = Regex("当前驱力[：:]\\s*([^；;]+)").find(ctx)
                     val seg = dm?.groupValues?.get(1)?.trim()
                     if (!seg.isNullOrBlank()) {
                         val name = seg.substringBefore("=").split("、").first().trim()
