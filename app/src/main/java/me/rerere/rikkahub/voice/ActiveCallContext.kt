@@ -51,6 +51,10 @@ object ActiveCallContext {
         return current.conversationId == conversationId && current.callId == callId
     }
 
+    /** 这个窗口当前是否在通话（响铃或接通都算）。 */
+    fun isInCallFor(conversationId: String): Boolean =
+        state?.conversationId == conversationId
+
     fun clear(conversationId: String, callId: String? = null) {
         val current = state ?: return
         if (current.conversationId == conversationId &&

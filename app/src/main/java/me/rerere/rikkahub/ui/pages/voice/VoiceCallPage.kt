@@ -52,6 +52,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import me.rerere.hugeicons.HugeIcons
@@ -203,6 +204,26 @@ fun VoiceCallPage(
     val idleUiState = remember { MutableStateFlow(VoiceCallUiState()).asStateFlow() }
     val uiState by (boundService?.uiState ?: idleUiState)
         .collectAsStateWithLifecycle(initialValue = VoiceCallUiState())
+
+    // 他用 end_voice_call 主动挂断：自动退回聊天（不然页面停在通话界面，
+    // 看起来像没挂掉）。只认进入本页之后发生的事件，防旧事件误退。
+    val aiHangUpEvent by VoiceCallService.aiHangUpEvent.collectAsStateWithLifecycle()
+    val pageEnteredAt = remember { System.currentTimeMillis() }
+    LaunchedEffect(aiHangUpEvent) {
+        if (aiHangUpEvent > pageEnteredAt) {
+            delay(800)
+            onBack()
+        }
+    }
+    // 他拒接她打来的电话：先让她看清「对方已拒绝：留言」，再自动退回聊天
+    LaunchedEffect(uiState.status, uiState.errorMessage) {
+        if (uiState.status == VoiceCallStatus.Error &&
+            uiState.errorMessage?.startsWith("对方已拒绝") == true
+        ) {
+            delay(3000)
+            onBack()
+        }
+    }
     
     // 通话中打字：输入框常驻底部，发送后他仍走通话文本+TTS 回复
     var typedText by remember { mutableStateOf("") }

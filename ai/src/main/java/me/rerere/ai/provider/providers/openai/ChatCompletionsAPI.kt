@@ -595,11 +595,31 @@ class ChatCompletionsAPI(
         // 模型不支持 IMAGE 时直接跳过 Image part, 不再发给 API。
         val supportsImage = model.inputModalities.contains(Modality.IMAGE)
 
+        // 通话灰字条不能留在历史中间当一条 system：很多中转只认首条 system，
+        // 中间的会被丢掉，他就看不到刚打过电话。把最近几条摘出来拼到首条
+        // system 末尾（没有 system 就在最前面新建一条），原位置不再重复出现。
+        val summaryTexts = filteredMessages.mapNotNull { it.voiceCallSummaryContextText() }
+            .takeLast(3)
+        var summaryMerged = summaryTexts.isEmpty()
+        if (!summaryMerged && filteredMessages.none { it.role == MessageRole.SYSTEM }) {
+            summaryMerged = true
+            add(buildJsonObject {
+                put("role", JsonPrimitive("system"))
+                put("content", summaryTexts.joinToString("\n\n"))
+            })
+        }
         filteredMessages.forEach { rawMessage ->
-            // 通话时长条进上下文时换成明确说法，免得 AI 把灰字条当成她新说的话
-            val message = rawMessage.voiceCallSummaryContextText()?.let { contextText ->
-                rawMessage.copy(parts = listOf(UIMessagePart.Text(contextText)))
-            } ?: rawMessage
+            if (rawMessage.voiceCallSummaryContextText() != null) return@forEach
+            val message = if (!summaryMerged && rawMessage.role == MessageRole.SYSTEM) {
+                summaryMerged = true
+                rawMessage.copy(
+                    parts = rawMessage.parts + UIMessagePart.Text(
+                        "\n\n" + summaryTexts.joinToString("\n\n")
+                    )
+                )
+            } else {
+                rawMessage
+            }
             if (message.role == MessageRole.ASSISTANT) {
                 addAssistantMessages(message, includeReasoning = true, supportsImage = supportsImage)
             } else {

@@ -708,7 +708,9 @@ class ChatService(
                 ?: return VoiceCallAnswerDecision(true)
             // 完整连接当前窗口上下文（GenerationHandler 按助手上下文长度截取），
             // 只剥 Reasoning 避免签名问题；心潮/实时注入也照常带入这一轮。
-            val history = conversation.currentMessages
+            // 决策轮只带最近 40 条：全历史+外置记忆召回太慢，响铃 25 秒超时
+            // 就会默认接听且没话说（拒绝不了/接通没声的根源之一）。
+            val history = conversation.currentMessages.takeLast(40)
                 .map { m -> m.copy(parts = m.parts.filterNot { it is UIMessagePart.Reasoning }) }
             val now = java.time.LocalDateTime.now()
                 .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
@@ -739,23 +741,38 @@ class ChatService(
                 settings = settings.copy(
                     forceConfirmToolCalls = false,
                     autoApproveAllTools = true,
+                    // 决策轮不做外置记忆召回（最长等 8 秒），响铃等不起
+                    externalMemories = emptyList(),
                 ),
-                model = model,
+                // 模型没勾 TOOL 能力时 provider 会把工具整表丢掉，他就永远
+                // 发不出接/拒信号；这一轮强制补上能力标记。
+                model = model.copy(
+                    abilities = (model.abilities + ModelAbility.TOOL).distinct()
+                ),
                 messages = messages,
-                assistant = assistant.copy(allowSkipReply = false),
+                assistant = assistant.copy(
+                    allowSkipReply = false,
+                    // 响铃决策要快：关思考、限长，只说一两句+调工具
+                    reasoningLevel = ReasoningLevel.OFF,
+                    streamOutput = true,
+                    maxTokens = 512,
+                ),
                 memories = if (assistant.useGlobalMemory) {
                     memoryRepository.getGlobalMemories()
                 } else {
                     memoryRepository.getMemoriesOfAssistant(assistant.id.toString())
                 },
-                tools = if (model.abilities.contains(ModelAbility.TOOL)) {
-                    listOf(createAnswerVoiceCallTool { toolDecision = it })
-                } else {
-                    emptyList()
-                },
+                // 只给接听工具：记忆/write_files 等内部工具会抢占这一轮，
+                // 他先调了别的工具就发不出接/拒信号（onlyProvidedTools）。
+                tools = listOf(
+                    createAnswerVoiceCallTool { decision ->
+                        if (toolDecision == null) toolDecision = decision
+                    }
+                ),
                 // 只生成一轮：工具执行完就结束，不让工具结果再触发第二句回复
                 maxSteps = 1,
                 conversationId = conversationId.toString(),
+                onlyProvidedTools = true,
             ).collect { chunk ->
                 if (chunk is GenerationChunk.Messages) {
                     replyText = chunk.messages.drop(messages.size)
@@ -1071,35 +1088,10 @@ class ChatService(
                     ?: settings.getCurrentAssistant()
                 val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
                     ?: return@launch
-                val provider = model.findProvider(settings.providers) ?: return@launch
-                val providerHandler = providerManager.getProviderByType(provider)
-
-                val systemPrompt = buildString {
-                    if (assistant.systemPrompt.isNotBlank()) append(assistant.systemPrompt)
-                    if (assistant.enableMemory) {
-                        val memories = if (assistant.useGlobalMemory) {
-                            memoryRepository.getGlobalMemories()
-                        } else {
-                            memoryRepository.getMemoriesOfAssistant(assistant.id.toString())
-                        }
-                        if (memories.isNotEmpty()) {
-                            appendLine()
-                            appendLine()
-                            appendLine("**Memories**")
-                            appendLine("These are memories stored via the memory_tool that you can reference in future conversations.")
-                            appendLine("[")
-                            memories.forEachIndexed { index, memory ->
-                                appendLine("    {")
-                                appendLine("        \"id\": ${memory.id},")
-                                appendLine("        \"content\": \"${memory.content.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"")
-                                appendLine("    }${if (index < memories.size - 1) "," else ""}")
-                            }
-                            appendLine("]")
-                        }
-                    }
+                // 事件只进系统层末尾；助手提示/记忆/通话状态/灰字条由
+                // GenerationHandler 统一拼顶层系统层，不在这里重复拼。
+                val eventNote = buildString {
                     append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
-                    // 当前通话状态（语音/视频、已通时长）进系统层
-                    append(me.rerere.rikkahub.voice.ActiveCallContext.promptFor(conversationId.toString()))
                     appendLine()
                     appendLine()
                     if (mustReply) {
@@ -1136,10 +1128,10 @@ class ChatService(
                     base.map { m -> m.copy(parts = m.parts.filterNot { p -> p is UIMessagePart.Reasoning }) }
                 }
                 val nodeCountBefore = currentConversation.messageNodes.size
-                val messages = buildList {
-                    add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(systemPrompt))))
-                    addAll(historyMessages)
-                }
+                val messages = historyMessages + UIMessage(
+                    role = MessageRole.SYSTEM,
+                    parts = listOf(UIMessagePart.Text(eventNote)),
+                )
 
                 val tools = buildList {
                     addAll(localTools.getTools(assistant.localTools, me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
@@ -1167,36 +1159,39 @@ class ChatService(
                     }
                 }
 
-                val params = TextGenerationParams(
-                    model = model,
-                    temperature = assistant.temperature,
-                    topP = assistant.topP,
-                    maxTokens = assistant.maxTokens,
-                    tools = tools,
-                    reasoningLevel = assistant.reasoningLevel,
-                    customHeaders = buildList {
-                        addAll(assistant.customHeaders)
-                        addAll(model.customHeaders)
-                    },
-                    customBody = buildList {
-                        addAll(assistant.customBodies)
-                        addAll(model.customBodies)
-                    },
-                )
-
-                val replyParts = StringBuilder()
-                providerHandler.streamText(
-                    providerSetting = provider,
+                // 必须走 GenerationHandler 的工具循环：直连 provider streamText
+                // 只流文字、从不执行工具，他在这一轮里调 end_voice_call/MCP
+                // 都不会真的发生（挂不了电话的根源之一）。
+                var replyText = ""
+                generationHandler.generateText(
+                    settings = settings.copy(
+                        forceConfirmToolCalls = false,
+                        autoApproveAllTools = true,
+                    ),
+                    model = model.copy(
+                        abilities = (model.abilities + ModelAbility.TOOL).distinct()
+                    ),
                     messages = messages,
-                    params = params,
+                    assistant = assistant.copy(allowSkipReply = !mustReply),
+                    memories = if (assistant.useGlobalMemory) {
+                        memoryRepository.getGlobalMemories()
+                    } else {
+                        memoryRepository.getMemoriesOfAssistant(assistant.id.toString())
+                    },
+                    tools = tools,
+                    maxSteps = 16,
+                    conversationId = conversationId.toString(),
                 ).collect { chunk ->
-                    val delta = chunk.choices.firstOrNull()?.delta
-                    if (delta != null) {
-                        val text = delta.toText()
-                        if (text.isNotBlank()) replyParts.append(text)
+                    if (chunk is GenerationChunk.Messages) {
+                        replyText = chunk.messages.drop(messages.size)
+                            .filter { it.role == MessageRole.ASSISTANT }
+                            .flatMap { it.parts }
+                            .filterIsInstance<UIMessagePart.Text>()
+                            .joinToString("") { it.text }
+                            .trim()
                     }
                 }
-                val replyText = replyParts.toString().trim()
+
                 if (replyText.isBlank() || replyText == "·" || replyText == "[PASS]") return@launch
 
                 // 生成期间她开口/打字了：这一轮作废，她那轮的注入块已带上动向
@@ -1299,13 +1294,6 @@ class ChatService(
                 Log.e(TAG, "generateVoiceCallEndedReply: no model found, conversationId=$conversationId")
                 return
             }
-            val provider = model.findProvider(settings.providers)
-            if (provider == null) {
-                Log.e(TAG, "generateVoiceCallEndedReply: no provider found, conversationId=$conversationId, modelId=${model.id}")
-                return
-            }
-            val providerHandler = providerManager.getProviderByType(provider)
-
             val historyMessages = currentConversation.currentMessages.let {
                 val base = if (assistant.contextMessageSize > 0) {
                     it.takeLast(assistant.contextMessageSize)
@@ -1325,6 +1313,13 @@ class ChatService(
                 "不到 1 秒"
             }
             val eventDescription = when {
+                answered && endedBy == "assistant" -> {
+                    val direction = if (incoming) "这通电话是你打给她的" else "这通电话是她打给你的"
+                    "[通话结束 · 后台静默带入，她看不见这一段] 你刚刚主动挂断了你们正在进行的$kind，" +
+                        "通话时长 $durationText，$direction。现在已经不在通话里了。" +
+                        "结合刚才通话的原文和上下文，在聊天里自然地回她一两句短话，" +
+                        "让她知道你挂了电话但人还在。不要假装还在通话。"
+                }
                 answered -> {
                     val direction = if (incoming) "这通电话是你打给她的" else "这通电话是她打给你的"
                     "[通话结束 · 后台静默带入，她看不见这一段] 她刚刚主动挂断了你们正在进行的$kind，" +
@@ -1348,36 +1343,51 @@ class ChatService(
             } + "只说正文，不要 markdown、thinking、代码、情绪标签或舞台说明，" +
                 "不要提系统事件、后台提示或工具，也不要只回「·」或 [PASS]。"
 
-            val messages = buildList {
-                if (assistant.systemPrompt.isNotEmpty()) {
-                    add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(assistant.systemPrompt))))
-                }
-                addAll(historyMessages)
-                // 事件放系统层末尾：不是她说的话，也不会存进聊天记录。
-                add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(eventDescription))))
-            }
-
-            val result = providerHandler.generateText(
-                providerSetting = provider,
-                messages = messages,
-                params = TextGenerationParams(
-                    model = model,
-                    temperature = assistant.temperature,
-                    topP = assistant.topP,
-                    maxTokens = assistant.maxTokens,
-                    reasoningLevel = assistant.reasoningLevel,
-                    customHeaders = buildList {
-                        addAll(assistant.customHeaders)
-                        addAll(model.customHeaders)
-                    },
-                    customBody = buildList {
-                        addAll(assistant.customBodies)
-                        addAll(model.customBodies)
-                    },
-                ),
+            // 事件放系统层末尾：不是她说的话，也不会存进聊天记录。
+            // 助手提示/记忆/灰字条由 GenerationHandler 拼顶层系统层。
+            val messages = historyMessages + UIMessage(
+                role = MessageRole.SYSTEM,
+                parts = listOf(UIMessagePart.Text(eventDescription)),
             )
 
-            val replyText = result.choices.firstOrNull()?.message?.toText()?.trim().orEmpty()
+            // 走正常生成管线（流式）：直连 provider 非流式 generateText 在
+            // 历史以 assistant+system 结尾时常返回空/只回思考，挂断回复就丢了。
+            // 不给任何工具，免得他挂断后又回拨或调别的工具；空回复重试一次。
+            var replyText = ""
+            for (attempt in 0..1) {
+                replyText = ""
+                generationHandler.generateText(
+                    settings = settings.copy(
+                        forceConfirmToolCalls = false,
+                        autoApproveAllTools = true,
+                    ),
+                    model = model,
+                    messages = messages,
+                    assistant = assistant.copy(allowSkipReply = false),
+                    memories = if (assistant.useGlobalMemory) {
+                        memoryRepository.getGlobalMemories()
+                    } else {
+                        memoryRepository.getMemoriesOfAssistant(assistant.id.toString())
+                    },
+                    tools = emptyList(),
+                    maxSteps = 1,
+                    conversationId = conversationId.toString(),
+                    onlyProvidedTools = true,
+                ).collect { chunk ->
+                    if (chunk is GenerationChunk.Messages) {
+                        replyText = chunk.messages.drop(messages.size)
+                            .filter { it.role == MessageRole.ASSISTANT }
+                            .flatMap { it.parts }
+                            .filterIsInstance<UIMessagePart.Text>()
+                            .joinToString("") { it.text }
+                            .trim()
+                    }
+                }
+                if (replyText.isNotBlank() && replyText != "·" &&
+                    replyText != "[PASS]" && replyText != "[SKIP]"
+                ) break
+                Log.w(TAG, "generateVoiceCallEndedReply: empty reply attempt=$attempt, conversationId=$conversationId")
+            }
             if (replyText.isBlank() || replyText == "·" || replyText == "[PASS]" || replyText == "[SKIP]") {
                 Log.w(TAG, "generateVoiceCallEndedReply: empty reply, conversationId=$conversationId")
                 return
@@ -1598,10 +1608,20 @@ class ChatService(
             checkInvalidMessages(conversationId)
             val conversation = getConversationFlow(conversationId).value
 
+            // 通话中这一轮：工具不走审批卡（通话界面看不到审批，end_voice_call
+            // 会卡在 Pending 永远挂不了），模型没勾 TOOL 能力也强制补上，
+            // 不然 provider 把工具整表丢掉，他调不了挂断/任何工具。
+            val inCall = me.rerere.rikkahub.voice.ActiveCallContext
+                .isInCallFor(conversationId.toString())
             // start generating
             generationHandler.generateText(
-                settings = settings,
-                model = model,
+                settings = if (inCall) settings.copy(
+                    forceConfirmToolCalls = false,
+                    autoApproveAllTools = true,
+                ) else settings,
+                model = if (inCall) model.copy(
+                    abilities = (model.abilities + ModelAbility.TOOL).distinct()
+                ) else model,
                 processingStatus = session.processingStatus,
                 messages = conversation.currentMessages.let {
                     if (messageRange != null) {
@@ -2590,6 +2610,11 @@ launchWithConversationReference(conversationId) {
         }
 
         updateConversation(conversationId, currentConversation.copy(messageNodes = updatedNodes))
+    }
+
+    /** 挂断时立刻取消本窗口正在跑的生成（不等待），挂断回复随后排队生成。 */
+    fun cancelGenerationJob(conversationId: Uuid) {
+        sessions[conversationId]?.getJob()?.cancel()
     }
 
     // 停止当前会话生成任务（不清理会话缓存）

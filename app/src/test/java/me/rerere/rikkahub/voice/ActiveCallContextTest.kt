@@ -80,6 +80,17 @@ class ActiveCallContextTest {
     }
 
     @Test
+    fun isInCallForMatchesRingingAndAnswered() {
+        ActiveCallContext.ringing("conv-1", "call-1", video = false, incoming = false)
+        assertTrue(ActiveCallContext.isInCallFor("conv-1"))
+        assertTrue(!ActiveCallContext.isInCallFor("conv-2"))
+        ActiveCallContext.answered("conv-1", "call-1", video = false, incoming = false, answeredAtMs = 0L)
+        assertTrue(ActiveCallContext.isInCallFor("conv-1"))
+        ActiveCallContext.clear("conv-1", "call-1")
+        assertTrue(!ActiveCallContext.isInCallFor("conv-1"))
+    }
+
+    @Test
     fun clearRemovesPrompt() {
         ActiveCallContext.answered("conv-1", "call-1", video = false, incoming = false, answeredAtMs = 0L)
         ActiveCallContext.clear("conv-1", "call-1")

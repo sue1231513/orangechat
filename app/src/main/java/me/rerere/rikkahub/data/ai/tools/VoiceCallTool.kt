@@ -1,8 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -91,15 +89,22 @@ fun createEndVoiceCallTool(context: Context): Tool = Tool(
 
             Logging.log("VoiceCallTool", "AI hanging up call, reason: $reason")
 
-            // 在主线程执行挂断
-            Handler(Looper.getMainLooper()).post {
-                VoiceCallService.requestAiHangUp(context)
+            // 直接调活着的服务实例挂断：通话页 bind 着服务时 stopService
+            // 停不掉它，只发 stop 信号电话根本不会挂。
+            val hungUp = VoiceCallService.requestAiHangUp(context)
+            if (!hungUp) {
+                return@Tool listOf(UIMessagePart.Text(
+                    buildJsonObject {
+                        put("success", false)
+                        put("error", "Call service is not running; the call was not ended")
+                    }.toString()
+                ))
             }
 
             listOf(UIMessagePart.Text(
                 buildJsonObject {
                     put("success", true)
-                    put("message", "Voice call ended. The user sees 'The other party hung up'. You can now send a follow-up text message explaining why you hung up.")
+                    put("message", "Voice call ended. The user sees 'The other party hung up' and returns to chat, where you will get a chance to leave her a follow-up message.")
                 }.toString()
             ))
         } catch (e: Exception) {

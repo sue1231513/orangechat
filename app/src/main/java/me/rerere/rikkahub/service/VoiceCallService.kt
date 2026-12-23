@@ -120,6 +120,8 @@ class VoiceCallService : Service(), KoinComponent {
     // 这条触发语不显示、不写回窗口，只留他的回复字幕。
     private var suppressPaiVoiceGreetingEcho = false
     private var callAnswered = false
+    // 她打来、决策轮他只调了接听工具没说话：接通后补触发他先开口
+    private var greetAfterAccept = false
     private var summaryAppended = false
     private var answerDecisionJob: Job? = null
     private var disconnectEnded = false
@@ -168,6 +170,7 @@ class VoiceCallService : Service(), KoinComponent {
     }
 
     override fun onCreate() {
+        liveInstance = this
         super.onCreate()
         Log.d(TAG, "Service创建")
         serviceScope.launch {
@@ -226,6 +229,7 @@ class VoiceCallService : Service(), KoinComponent {
     }
     
     override fun onDestroy() {
+        if (liveInstance === this) liveInstance = null
         customTtsState?.cleanup()
         customTtsState = null
         super.onDestroy()
@@ -271,6 +275,7 @@ class VoiceCallService : Service(), KoinComponent {
         this.suppressPaiVoiceGreetingEcho = false
         // 楠楠打过来也先响铃：AI 知道来电、自己决定接不接，接了才算通话开始
         this.callAnswered = false
+        this.greetAfterAccept = false
         this.isMuted = false
         this.summaryAppended = false
         this.disconnectEnded = false
@@ -335,6 +340,11 @@ class VoiceCallService : Service(), KoinComponent {
         }
         answerDecisionJob?.cancel()
         answerDecisionJob = null
+        // 挂断即取消本窗口正在跑的生成：不然他最后一句/待审批工具会一直占着，
+        // 通话条和挂断回复排在它后面永远等不到（她挂断没回复的根源之一）。
+        if (::conversationId.isInitialized) {
+            chatService.cancelGenerationJob(conversationId)
+        }
         incomingGreetingJob?.cancel()
         incomingGreetingJob = null
         suppressPaiVoiceGreetingEcho = false
@@ -351,10 +361,13 @@ class VoiceCallService : Service(), KoinComponent {
         }
         val effectiveEndedBy = if (disconnectEnded) "disconnect" else endedBy
         // 她主动挂断（接通后挂断、响铃拒接、她打来又取消）都要让他知道并回复；
-        // 来电犹豫超时是他取消，也触发。AI 自己挂断/拒接、连接断开不额外触发，
-        // 免得和他当轮已经说的话重复。
+        // 来电犹豫超时是他取消，也触发；他自己接通后挂断也要在聊天留一句。
+        // AI 响铃拒接已在 declineByAi 留过话，连接断开不额外触发。
         val shouldNotifyReply = !disconnectEnded &&
             (effectiveEndedBy == "user" ||
+                // 他自己挂断也要在聊天里留一句：通话轮的后续文字带通话标记
+                // 聊天框看不见，不触发这轮她只看到灰字条、他像消失了。
+                (wasAnswered && effectiveEndedBy == "assistant") ||
                 (!wasAnswered && wasIncoming && effectiveEndedBy == "timeout"))
 
         // 聊天框通话条（像微信）：接通过的显示时长，谁挂的都显示；
@@ -441,7 +454,7 @@ class VoiceCallService : Service(), KoinComponent {
         val decisionCallId = callRecordId
         val decisionConversationId = conversationId
         answerDecisionJob = serviceScope.launch {
-            val decision = withTimeoutOrNull(25_000) {
+            val decision = withTimeoutOrNull(60_000) {
                 chatService.decideVoiceCallAnswer(decisionConversationId, callVideo)
             }
             if (callRecordId != decisionCallId || conversationId != decisionConversationId) return@launch
@@ -450,6 +463,8 @@ class VoiceCallService : Service(), KoinComponent {
                 // 他先说的那句存回同一窗口（VoiceCall 标记：聊天框隐藏、原文进记忆），
                 // 接通后通话监控会把它显示为字幕并朗读，是通话第一句。
                 val greeting = decision?.message.orEmpty()
+                // 只调了接听工具没说话：接通后补一轮让他先开口，别接通了没声
+                greetAfterAccept = greeting.isBlank()
                 if (greeting.isNotBlank()) {
                     chatService.appendVoiceCallMessages(
                         decisionConversationId,
@@ -479,6 +494,14 @@ class VoiceCallService : Service(), KoinComponent {
     /** AI 选择不接：通话页显示拒绝+他留的话，聊天框留通话条，他的话也进聊天。 */
     private fun declineByAi(message: String) {
         ActiveCallContext.clear(conversationId.toString(), callRecordId)
+        // 让她看清拒接留言后自动收尾：不清理的话 activeConversationId 还占着，
+        // 下次拨打会被当成已有通话忽略。通话条已留，endCall 不会重复写。
+        serviceScope.launch {
+            delay(3500)
+            if (_uiState.value.status == VoiceCallStatus.Error) {
+                endCall(endedBy = "assistant")
+            }
+        }
         val text = message.ifBlank { "现在不想接" }
         _uiState.update {
             it.copy(status = VoiceCallStatus.Error, errorMessage = "对方已拒绝：$text")
@@ -556,12 +579,12 @@ class VoiceCallService : Service(), KoinComponent {
         // Eli 主动打来、她刚接听：他要知道已经接通，并由他先开口，
         // 回复直接进通话界面字幕。她打来、AI 决定接听那条不走这里，
         // 决策轮已经先说了一句，避免接通后重复问候。
-        val shouldGreetAfterAnswer = callIncoming
-        val greetingReason = incomingReason
+        val shouldGreetAfterAnswer = callIncoming || greetAfterAccept
+        val greetingReason = if (callIncoming) incomingReason else ""
         if (usePaiVoice) {
             startPaiVoiceClient()
             if (shouldGreetAfterAnswer) {
-                triggerPaiVoiceIncomingGreeting(greetingReason)
+                triggerPaiVoiceIncomingGreeting(greetingReason, incoming = callIncoming)
             }
         } else {
             val acceptedCallId = callRecordId
@@ -574,7 +597,8 @@ class VoiceCallService : Service(), KoinComponent {
                     if (shouldGreetAfterAnswer) {
                         triggerLocalIncomingGreeting(
                             callId = acceptedCallId ?: "",
-                            reason = greetingReason,
+                            reason = if (callIncoming) greetingReason
+                            else "这通电话是她打给你的，你刚刚接听了。",
                         )
                     }
                 }
@@ -627,9 +651,13 @@ class VoiceCallService : Service(), KoinComponent {
      * 触发语不记字幕、不写回窗口；后端 reply_text/TTS 照常进通话界面，
      * 生成结束只把他的回复写回同一窗口。
      */
-    private fun triggerPaiVoiceIncomingGreeting(reason: String) {
+    private fun triggerPaiVoiceIncomingGreeting(reason: String, incoming: Boolean = true) {
         val instruction = buildString {
-            append("[后台静默带入，她看不见这一段] 她刚刚接听了你打来的电话，电话已经接通。")
+            if (incoming) {
+                append("[后台静默带入，她看不见这一段] 她刚刚接听了你打来的电话，电话已经接通。")
+            } else {
+                append("[后台静默带入，她看不见这一段] 她给你打来电话，你刚刚接听了，电话已经接通。")
+            }
             if (reason.isNotBlank()) append("你打来时想说的是：「$reason」。")
             append(
                 "现在必须由你先开口，结合刚才的上下文自然地说一两句短话；" +
@@ -1636,9 +1664,24 @@ class VoiceCallService : Service(), KoinComponent {
         /** AI 用 end_voice_call 工具挂断时先记下，endCall 据此写通话条。 */
         @Volatile var pendingEndedBy: String? = null
 
-        fun requestAiHangUp(context: Context) {
+        // 活着的服务实例：通话页 bind 着服务时 stopService 停不掉它
+        // （bound+started 两个条件都解除才 onDestroy），AI 挂断必须
+        // 直接调实例 endCall，不然他调了工具电话也不挂。
+        @Volatile private var liveInstance: VoiceCallService? = null
+
+        /** AI 主动挂断事件（时间戳），通话页收到后自动退回聊天。 */
+        private val _aiHangUpEvent = MutableStateFlow(0L)
+        val aiHangUpEvent: StateFlow<Long> = _aiHangUpEvent.asStateFlow()
+
+        fun requestAiHangUp(context: Context): Boolean {
+            val instance = liveInstance
+            if (instance == null || !instance.isInCall()) return false
             pendingEndedBy = "assistant"
-            stopService(context)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                instance.endCall(endedBy = "assistant")
+                _aiHangUpEvent.value = System.currentTimeMillis()
+            }
+            return true
         }
 
         private val _activeConversationId = MutableStateFlow<String?>(null)
