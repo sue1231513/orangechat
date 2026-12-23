@@ -82,7 +82,14 @@ class RikkaAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    // 实时注入：上次前台包名与窗口标题、聊天文字快照（去重用）
+    private var lastForegroundPkg: String? = null
+    private var lastWindowTitle: String = ""
+    private var lastSnapshotAtMs: Long = 0
+    private val seenTexts = LinkedHashSet<String>()
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        try { recordRealtime(event) } catch (_: Exception) {}
         // Phase 12 — feed foreground-app transitions to the workflow trigger dispatcher.
         // We only care about TYPE_WINDOW_STATE_CHANGED and only when the package name is
         // present. The dispatcher itself de-dupes (skips no-op transitions) and dispatches
@@ -92,6 +99,76 @@ class RikkaAccessibilityService : AccessibilityService() {
             if (!pkg.isNullOrBlank()) {
                 me.rerere.rikkahub.workflow.trigger.AppForegroundDispatcher.onForegroundChange(pkg)
             }
+        }
+    }
+
+    /**
+     * 实时信息注入记录（被动线）：
+     * - 软件开关：前台软件变化时记一条，带时间戳（记录侧自动带）。
+     * - 聊天内容：她在输入框打的字（TYPE_VIEW_TEXT_CHANGED，非密码框）；
+     *   窗口里新出现的文字（她发的和对方回的都在里面），带软件名+窗口标题。
+     * 橘瓣自己的窗口不记，避免把和 Eli 的对话重复注入。
+     */
+    private fun recordRealtime(event: AccessibilityEvent?) {
+        if (event == null) return
+        val pkg = event.packageName?.toString() ?: return
+        if (pkg == packageName) return
+        val appLabel = try {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+        } catch (_: Exception) { pkg }
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                val title = event.text?.joinToString(" ")?.trim().orEmpty()
+                if (title.isNotBlank()) lastWindowTitle = title
+                if (pkg != lastForegroundPkg) {
+                    val from = lastForegroundPkg
+                    lastForegroundPkg = pkg
+                    seenTexts.clear()
+                    me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH,
+                        appLabel, lastWindowTitle,
+                        if (from == null) "打开了$appLabel" else "切换到了$appLabel"
+                    )
+                }
+            }
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                // 密码框不记
+                if (event.isPassword) return
+                val typed = event.text?.joinToString("")?.trim().orEmpty()
+                if (typed.length >= 2) {
+                    me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.CHAT,
+                        appLabel, lastWindowTitle, "她打字：$typed"
+                    )
+                }
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                val now = System.currentTimeMillis()
+                if (now - lastSnapshotAtMs < 2000) return
+                lastSnapshotAtMs = now
+                val root = rootInActiveWindow ?: return
+                val texts = mutableListOf<String>()
+                collectTexts(root, texts, depth = 0)
+                for (t in texts) {
+                    if (t.length in 2..200 && seenTexts.add(t)) {
+                        me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                            me.rerere.rikkahub.realtime.RealtimeInjection.Category.CHAT,
+                            appLabel, lastWindowTitle, t
+                        )
+                    }
+                }
+                while (seenTexts.size > 300) seenTexts.remove(seenTexts.first())
+            }
+        }
+    }
+
+    private fun collectTexts(node: AccessibilityNodeInfo, out: MutableList<String>, depth: Int) {
+        if (depth > 12 || out.size > 80) return
+        if (!node.isPassword) {
+            node.text?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        }
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collectTexts(it, out, depth + 1) }
         }
     }
 

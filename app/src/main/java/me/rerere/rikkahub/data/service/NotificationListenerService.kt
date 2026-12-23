@@ -83,6 +83,23 @@ class RikkaNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         super.onNotificationPosted(sbn)
         addNotification(sbn)
+        // 实时注入：通知一来就记下，她正和 Eli 说话时下一句回复就能带上
+        try {
+            val extras = sbn.notification.extras
+            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+            val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+            val appLabel = try {
+                packageManager.getApplicationLabel(
+                    packageManager.getApplicationInfo(sbn.packageName, 0)
+                ).toString()
+            } catch (_: Exception) { sbn.packageName }
+            if (text.isNotBlank() && sbn.packageName != packageName) {
+                me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                    me.rerere.rikkahub.realtime.RealtimeInjection.Category.NOTIFICATION,
+                    appLabel, title, text
+                )
+            }
+        } catch (_: Exception) {}
     }
     
     override fun onNotificationRemoved(sbn: StatusBarNotification) {

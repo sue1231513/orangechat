@@ -124,6 +124,15 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("ssh")
     data object Ssh : LocalToolOption()
+
+    /**
+     * 实时查询（主动线）。楠楠在系统工具栏打开这个开关，Eli 才有 realtime_query 工具：
+     * 自己查「上次结束对话到现在」她手机上的记录（聊天内容/软件开关/系统通知/后端服务）。
+     * 查询与后台记录、静默注入是并行线，互不影响。
+     */
+    @Serializable
+    @SerialName("realtime_query")
+    data object RealtimeQuery : LocalToolOption()
 }
  
 class LocalTools(
@@ -532,6 +541,50 @@ class LocalTools(
         )
     }
  
+
+    val realtimeQueryTool by lazy {
+        Tool(
+            name = "realtime_query",
+            description = """
+                查询楠楠手机上「上次结束对话到现在」发生的记录。记录分四类：
+                聊天内容（她在别的软件打了什么、对方回了什么，带软件名和窗口标题即发给谁）、
+                软件开关（她点开/切换了哪些软件，带时间）、
+                系统通知（谁给她发了什么通知）、
+                后端服务（心潮等后端服务的消息）。
+                什么时候查：她隔了很久回来、你想知道她刚才在干什么时；
+                她提到别的软件/别的人/刚收到的消息而你不清楚时；
+                你主动想找她、想自然地接上她近况时。
+                什么时候不要查：正在热聊且话题与手机动向无关时不要打断去查；
+                不要为了查而查，更不要查完逐条汇报——这是你本来就该心里有数的近况，
+                自然地体现在话里即可，不要说「我查了你的记录」。
+                参数 since_minutes：往前查多少分钟。估算上次结束对话距今多久就填多久，
+                不确定就填 180。返回按小类分组、带时间的记录文字；没有记录时返回空说明。
+            """.trimIndent().replace("\n", " "),
+            parameters = {
+                InputSchema.Obj(
+                    properties = buildJsonObject {
+                        put("since_minutes", buildJsonObject {
+                            put("type", "integer")
+                            put("description", "往前查多少分钟（从上次结束对话到现在）；不确定填 180")
+                        })
+                    },
+                    required = listOf("since_minutes")
+                )
+            },
+            execute = {
+                val minutes = it.jsonObject["since_minutes"]?.jsonPrimitive?.contentOrNull
+                    ?.toLongOrNull()?.coerceIn(1, 60 * 24 * 7) ?: 180L
+                val since = System.currentTimeMillis() - minutes * 60_000L
+                val records = me.rerere.rikkahub.realtime.RealtimeInjection.query(since, limit = 100)
+                val body = me.rerere.rikkahub.realtime.RealtimeInjection.format(records)
+                listOf(UIMessagePart.Text(
+                    if (body.isBlank()) "这段时间没有记录（无障碍/通知监听可能未开启，或她没动手机）。"
+                    else body
+                ))
+            }
+        )
+    }
+
     fun getTools(
         options: List<LocalToolOption>,
         conversationId: String? = null,
@@ -616,6 +669,9 @@ class LocalTools(
             tools.add(me.rerere.rikkahub.data.ai.tools.local.scrollTool(invocationContext))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.globalActionTool(invocationContext))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.takeScreenshotTool(context))
+        }
+        if (options.contains(LocalToolOption.RealtimeQuery)) {
+            tools.add(realtimeQueryTool)
         }
         if (options.contains(LocalToolOption.Ssh)) {
             tools.add(me.rerere.rikkahub.data.ai.tools.local.sshExecTool(context))

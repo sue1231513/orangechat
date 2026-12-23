@@ -571,7 +571,7 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 )
 
                 // 构建系统提示词（包含记忆 + 上下文，都放在最后面避免被网关淹没）
-                val systemPrompt = buildSystemPrompt(assistant, settings, idleMinutes, proactiveSetting.jumpIdleThresholdMinutes, isFromDeviceEvent, if (isFromDeviceEvent) deviceEventContext else contextStr)
+                val systemPrompt = buildSystemPrompt(assistant, settings, idleMinutes, proactiveSetting.jumpIdleThresholdMinutes, isFromDeviceEvent, if (isFromDeviceEvent) deviceEventContext else contextStr) + me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock()
 
                 // user message 只放简短指令（上下文已在系统提示词中）
                 val userMessage = UIMessage(
@@ -674,6 +674,13 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 // AI总是可以跳转，不需要allowForceJump开关
                 val shouldJump = hasJumpFlag
 
+                // 激进/主动不显示思考：剥离 Reasoning，设定/世界书不外露
+                if (aiMessage.parts.any { it is UIMessagePart.Reasoning }) {
+                    updateOrAppendAiMessage(
+                        conversationId,
+                        aiMessage.copy(parts = aiMessage.parts.filterNot { it is UIMessagePart.Reasoning })
+                    )
+                }
                 // 若移除了标记，同步更新 session 里 aiMessage 的文本 parts
                 if (rawText != replyText) {
                     val cleanedAiMessage = aiMessage.copy(

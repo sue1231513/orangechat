@@ -50,7 +50,7 @@ class XinchaoService : Service() {
                 }
                 if (XinchaoConfig.bridgeEnabled) {
                     val bridge = XinchaoBridge { signal ->
-                        XinchaoStatus.signal(); synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
+                        XinchaoStatus.signal(); me.rerere.rikkahub.realtime.RealtimeInjection.record(me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND, "心潮", signal.reason, signal.message.take(200)); synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
                         var accepted = false
                         for (listener in signalListeners) { try { if (listener(signal)) accepted = true } catch (e: Exception) { Log.w(TAG, "Fallback signal error: ${e.message}") } }
                         accepted
@@ -94,7 +94,7 @@ class XinchaoService : Service() {
     }
     private fun startBridge() {
         bridge = XinchaoBridge { signal ->
-            XinchaoStatus.signal(); synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
+            XinchaoStatus.signal(); me.rerere.rikkahub.realtime.RealtimeInjection.record(me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND, "心潮", signal.reason, signal.message.take(200)); synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
             var accepted = false
             for (listener in signalListeners) { try { if (listener(signal)) accepted = true } catch (e: Exception) { Log.w(TAG, "Signal listener error: ${e.message}") } }
             try { updateNotification(signal.message.take(40)) } catch (_: Exception) {}

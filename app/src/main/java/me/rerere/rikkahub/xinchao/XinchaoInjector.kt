@@ -77,14 +77,20 @@ object XinchaoInjector {
                 val ctx = json.optString("additionalContext", "")
                 if (ctx.isNotBlank()) {
                     Log.d(TAG, "Context fetched: ${ctx.take(80)}...")
-                    // 标题下动态标签：真实格式 当前驱力：想她、想黏着她…=0.891；…
-                    val dm = Regex("当前驱力[：:]\\s*([^；;]+)").find(ctx)
-                    val seg = dm?.groupValues?.get(1)?.trim()
-                    if (!seg.isNullOrBlank()) {
-                        val name = seg.substringBefore("=").split("、").first().trim()
-                        val v = seg.substringAfter("=", "").trim().toDoubleOrNull() ?: 0.0
-                        val tier = when { v >= 0.8 -> "涌"; v >= 0.6 -> "涨"; v >= 0.4 -> "平"; else -> "静" }
-                        XinchaoStatus.label("心潮：" + name + "·" + tier)
+                    // 标题下动态标签：此刻：想她（涌）、牵挂（涨）、分享欲（平）；情绪 平静
+                    val drivesPart = ctx.substringAfter("当前驱力：", "").substringBefore("
+")
+                    if (drivesPart.isNotBlank()) {
+                        val items = drivesPart.split("；").mapNotNull { seg ->
+                            val name = seg.substringBefore("=").split("、").first().substringBefore("：").trim()
+                            val v = seg.substringAfter("=", "").trim().toDoubleOrNull()
+                            if (name.isBlank() || v == null) null else {
+                                val tier = when { v >= 0.8 -> "涌"; v >= 0.6 -> "涨"; v >= 0.4 -> "平"; v >= 0.2 -> "落"; else -> "静" }
+                                name + "（" + tier + "）"
+                            }
+                        }.take(3)
+                        val emo = Regex("此刻情绪[：:]\s*([^（(，,]+)").find(ctx)?.groupValues?.get(1)?.trim() ?: ""
+                        if (items.isNotEmpty()) XinchaoStatus.label("此刻：" + items.joinToString("、") + if (emo.isNotBlank()) "；情绪 " + emo else "")
                     }
                 }
                 return ctx

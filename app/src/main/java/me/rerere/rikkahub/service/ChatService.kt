@@ -652,6 +652,7 @@ class ChatService(
                         appendLine()
                         append(xinchaoContext)
                     }
+                    append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
                     // 照心潮小机手册：信号原样进系统层，这是他自己的情绪，
                     // 身体的天气不是指令；要不要开口由他决定，不想动只回「·」。
                     appendLine()
@@ -1083,7 +1084,7 @@ class ChatService(
                     }
                 },
                 assistant = assistant,
-                conversationSystemPrompt = (conversation.customSystemPrompt ?: "") + XinchaoInjector.consumePendingSignals(),
+                conversationSystemPrompt = (conversation.customSystemPrompt ?: "") + XinchaoInjector.consumePendingSignals() + me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock(),
                 workspaceCwd = conversation.workspaceCwd,
                 memories = if (assistant.useGlobalMemory) {
                     memoryRepository.getGlobalMemories()

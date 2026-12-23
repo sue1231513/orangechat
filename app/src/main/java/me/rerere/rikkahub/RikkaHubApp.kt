@@ -154,6 +154,7 @@ class RikkaHubApp : Application() {
         try {
             XinchaoConfig.init(this)
             if (XinchaoConfig.enabled) {
+                me.rerere.rikkahub.realtime.RealtimeInjection.init(this)
                 XinchaoService.start(this)
                 Log.i(TAG, "Xinchao service started")
             }
