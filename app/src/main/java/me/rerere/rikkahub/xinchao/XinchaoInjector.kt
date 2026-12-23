@@ -89,8 +89,8 @@ object XinchaoInjector {
                                 name + "（" + tier + "）"
                             }
                         }.take(3)
-                        val emo = Regex("此刻情绪[：:]\s*([^（(，,]+)").find(ctx)?.groupValues?.get(1)?.trim() ?: ""
-                        if (items.isNotEmpty()) XinchaoStatus.label("此刻：" + items.joinToString("、") + if (emo.isNotBlank()) "；情绪 " + emo else "")
+                        val emo = Regex("此刻情绪[：:]\\s*([^（(，,]+)").find(ctx)?.groupValues?.get(1)?.trim() ?: ""
+                        if (items.isNotEmpty()) XinchaoStatus.label("此刻：" + items.joinToString("、") + (if (emo.isNotBlank()) "；情绪 " + emo else ""))
                     }
                 }
                 return ctx
