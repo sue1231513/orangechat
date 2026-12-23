@@ -61,6 +61,7 @@ import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.utils.applyPlaceholders
+import me.rerere.rikkahub.voice.ActiveCallContext
 import java.util.Locale
 import kotlin.time.Clock
  
@@ -183,6 +184,7 @@ class GenerationHandler(
                     processingStatus = processingStatus,
                     conversationSystemPrompt = conversationSystemPrompt,
                     workspaceCwd = workspaceCwd,
+                    conversationId = conversationId,
                 )
                 messages = messages.visualTransforms(
                     transformers = outputTransformers,
@@ -379,6 +381,7 @@ class GenerationHandler(
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
         conversationSystemPrompt: String? = null,
         workspaceCwd: String? = null,
+        conversationId: String? = null,
     ) {
         val internalMessages = buildList {
             val system = buildString {
@@ -391,7 +394,11 @@ class GenerationHandler(
                 if (effectiveSystemPrompt.isNotBlank()) {
                     append(effectiveSystemPrompt)
                 }
- 
+
+                // 当前通话状态（语音/视频、已通时长）：只进系统层、不落聊天记录，
+                // 让他知道这会儿是在打电话，回复按通话来。没在通话时为空串。
+                append(ActiveCallContext.promptFor(conversationId))
+
                 // 记忆
                 if (assistant.enableMemory) {
                     appendLine()

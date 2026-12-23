@@ -23,6 +23,7 @@ import me.rerere.rikkahub.data.datastore.getAssistantById
 import org.json.JSONArray
 import org.json.JSONObject
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.voiceCallSummaryContextText
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
 import me.rerere.rikkahub.VOICE_CALL_NOTIFICATION_CHANNEL_ID
@@ -36,6 +37,7 @@ import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.uuid.Uuid
+import me.rerere.rikkahub.voice.ActiveCallContext
 import me.rerere.rikkahub.voice.VoiceCallManager
 import me.rerere.rikkahub.voice.VoiceCallManagerState
 import me.rerere.rikkahub.voice.VisionChain
@@ -110,6 +112,12 @@ class VoiceCallService : Service(), KoinComponent {
     private var callConversationTitle = ""
     private var callVideo = false
     private var callIncoming = false
+    // Eli 主动打来时他自己写的那句来电话语，接通后带给他先开口
+    private var incomingReason = ""
+    private var incomingGreetingJob: Job? = null
+    // PaiVoice 没有系统事件协议，接听首句靠一条静默 text 触发；
+    // 这条触发语不显示、不写回窗口，只留他的回复字幕。
+    private var suppressPaiVoiceGreetingEcho = false
     private var callAnswered = false
     private var summaryAppended = false
     private var answerDecisionJob: Job? = null
@@ -202,6 +210,7 @@ class VoiceCallService : Service(), KoinComponent {
                 incomingCall = isIncoming,
                 usePaiVoice = intent.getBooleanExtra("paiVoice", false),
                 preAccepted = intent.getBooleanExtra("preAccepted", false),
+                incomingReason = intent.getStringExtra("incomingReason").orEmpty(),
             )
         } catch (e: Exception) {
             Log.e(TAG, "启动通话失败", e)
@@ -230,7 +239,8 @@ class VoiceCallService : Service(), KoinComponent {
         videoMode: VideoMode = VideoMode.Off,
         incomingCall: Boolean = false,
         usePaiVoice: Boolean = false,
-        preAccepted: Boolean = false
+        preAccepted: Boolean = false,
+        incomingReason: String = ""
     ) {
         if (isInCall()) {
             Log.w(TAG, "已在通话中")
@@ -250,6 +260,10 @@ class VoiceCallService : Service(), KoinComponent {
         this.callConversationTitle = runCatching { conversation.value.title }.getOrDefault("")
         this.callVideo = videoMode != VideoMode.Off
         this.callIncoming = incomingCall || preAccepted
+        this.incomingReason = incomingReason.trim()
+        this.incomingGreetingJob?.cancel()
+        this.incomingGreetingJob = null
+        this.suppressPaiVoiceGreetingEcho = false
         // 楠楠打过来也先响铃：AI 知道来电、自己决定接不接，接了才算通话开始
         this.callAnswered = false
         this.isMuted = false
@@ -257,6 +271,13 @@ class VoiceCallService : Service(), KoinComponent {
         this.disconnectEnded = false
         
         _activeConversationId.value = conversationId.toString()
+        // 通话状态进系统层：响铃先记下，接通后带已通时长（见 ActiveCallContext）
+        ActiveCallContext.ringing(
+            conversationId = conversationId.toString(),
+            callId = this.callRecordId ?: "",
+            video = this.callVideo,
+            incoming = this.callIncoming,
+        )
         
         _uiState.update {
             it.copy(
@@ -302,34 +323,63 @@ class VoiceCallService : Service(), KoinComponent {
     fun endCall(endedBy: String = pendingEndedBy ?: "user") {
         if (!isInCall()) return
         pendingEndedBy = null
+        // 挂断即清通话状态，之后的打字聊天不再带通话提示；
+        // 通话时长改由聊天框灰字条进上下文（见 voiceCallSummaryContextText）
+        if (::conversationId.isInitialized) {
+            ActiveCallContext.clear(conversationId.toString(), callRecordId)
+        }
         answerDecisionJob?.cancel()
         answerDecisionJob = null
+        incomingGreetingJob?.cancel()
+        incomingGreetingJob = null
+        suppressPaiVoiceGreetingEcho = false
+
+        // 先把这一通的结束事实全部捕获，再清状态：
+        // 她挂断后要触发他回复，生成时不能再靠已经清掉的通话状态猜。
+        val wasAnswered = callAnswered
+        val wasIncoming = callIncoming
+        val wasVideo = callVideo
+        val durationSeconds = if (wasAnswered) {
+            ((System.currentTimeMillis() - callStartTime) / 1000).coerceAtLeast(0)
+        } else {
+            0L
+        }
+        val effectiveEndedBy = if (disconnectEnded) "disconnect" else endedBy
+        // 她主动挂断（接通后挂断、响铃拒接、她打来又取消）都要让他知道并回复；
+        // 来电犹豫超时是他取消，也触发。AI 自己挂断/拒接、连接断开不额外触发，
+        // 免得和他当轮已经说的话重复。
+        val shouldNotifyReply = !disconnectEnded &&
+            (effectiveEndedBy == "user" ||
+                (!wasAnswered && wasIncoming && effectiveEndedBy == "timeout"))
 
         // 聊天框通话条（像微信）：接通过的显示时长，谁挂的都显示；
-        // 响铃没接通就取消的显示已取消。AI 拒绝已在 declineByAi 留过条，不重复。
-        if (!summaryAppended && ::conversationId.isInitialized) {
+        // 响铃阶段按拒接/取消/对方已取消显示。AI 拒绝已在 declineByAi 留过条，不重复。
+        // notifyReply 时通话条和挂断回复在 ChatService 同一顺序链里落盘，
+        // 保证先看到灰字条、再看到他的回复。
+        if (!summaryAppended && ::conversationId.isInitialized &&
+            (wasAnswered || shouldNotifyReply)
+        ) {
             summaryAppended = true
-            val kind = if (callVideo) "视频通话" else "语音通话"
-            if (callAnswered) {
-                val seconds = ((System.currentTimeMillis() - callStartTime) / 1000).coerceAtLeast(0)
-                chatService.appendVoiceCallSummary(
-                    conversationId = conversationId,
-                    text = "$kind ${formatCallDuration(seconds)}",
-                    durationSeconds = seconds,
-                    video = callVideo,
-                    incoming = callIncoming,
-                    endedBy = if (disconnectEnded) "disconnect" else endedBy,
-                    delayMs = 500,
-                )
-            } else if (!callIncoming) {
-                chatService.appendVoiceCallSummary(
-                    conversationId = conversationId,
-                    text = "$kind 已取消",
-                    video = callVideo,
-                    incoming = false,
-                    endedBy = endedBy,
-                )
+            val kind = if (wasVideo) "视频通话" else "语音通话"
+            val summaryText = when {
+                wasAnswered -> "$kind ${formatCallDuration(durationSeconds)}"
+                wasIncoming && effectiveEndedBy == "timeout" -> "$kind 对方已取消"
+                wasIncoming -> "$kind 已拒绝"
+                else -> "$kind 已取消"
             }
+            chatService.appendVoiceCallSummary(
+                conversationId = conversationId,
+                text = summaryText,
+                durationSeconds = durationSeconds,
+                video = wasVideo,
+                incoming = wasIncoming,
+                endedBy = effectiveEndedBy,
+                // 接通过的等半秒：让 PaiVoice 最后一轮字幕先写回窗口，
+                // 挂断回复才能接上完整原文；响铃阶段没有字幕，不用等。
+                delayMs = if (wasAnswered) 500 else 0,
+                notifyReply = shouldNotifyReply,
+                callAnswered = wasAnswered,
+            )
         }
 
         // 挂断悬浮球消失
@@ -423,6 +473,7 @@ class VoiceCallService : Service(), KoinComponent {
 
     /** AI 选择不接：通话页显示拒绝+他留的话，聊天框留通话条，他的话也进聊天。 */
     private fun declineByAi(message: String) {
+        ActiveCallContext.clear(conversationId.toString(), callRecordId)
         val text = message.ifBlank { "现在不想接" }
         _uiState.update {
             it.copy(status = VoiceCallStatus.Error, errorMessage = "对方已拒绝：$text")
@@ -471,6 +522,13 @@ class VoiceCallService : Service(), KoinComponent {
         // 两条路径接通都先把音频路由切到通话模式（免提默认开）
         applyCallAudioRoute()
         callStartTime = System.currentTimeMillis()
+        ActiveCallContext.answered(
+            conversationId = conversationId.toString(),
+            callId = callRecordId ?: "",
+            video = _uiState.value.isVideoOn,
+            incoming = callIncoming,
+            answeredAtMs = callStartTime,
+        )
         startCallRecorder()
 
         _uiState.update { it.copy(status = VoiceCallStatus.Listening) }
@@ -490,8 +548,16 @@ class VoiceCallService : Service(), KoinComponent {
                 it.copy(errorMessage = "没有麦克风权限，他听不见你说话；可以打字，或去系统设置给橘瓣开麦克风权限后重新拨打。")
             }
         }
+        // Eli 主动打来、她刚接听：他要知道已经接通，并由他先开口，
+        // 回复直接进通话界面字幕。她打来、AI 决定接听那条不走这里，
+        // 决策轮已经先说了一句，避免接通后重复问候。
+        val shouldGreetAfterAnswer = callIncoming
+        val greetingReason = incomingReason
         if (usePaiVoice) {
             startPaiVoiceClient()
+            if (shouldGreetAfterAnswer) {
+                triggerPaiVoiceIncomingGreeting(greetingReason)
+            }
         } else {
             val acceptedCallId = callRecordId
             serviceScope.launch {
@@ -500,6 +566,12 @@ class VoiceCallService : Service(), KoinComponent {
                 // 监控一开始就会显示并朗读；太早监控会因管理器未 active 把第一句吞掉。
                 if (callRecordId == acceptedCallId && _uiState.value.isConnected) {
                     startConversationMonitor()
+                    if (shouldGreetAfterAnswer) {
+                        triggerLocalIncomingGreeting(
+                            callId = acceptedCallId ?: "",
+                            reason = greetingReason,
+                        )
+                    }
                 }
             }
         }
@@ -507,6 +579,65 @@ class VoiceCallService : Service(), KoinComponent {
         Log.d(TAG, "来电已接听")
     }
     
+    /**
+     * 本地语音路径：她接听 Eli 来电后触发他先开口。
+     * 回复带 VoiceCall 标记存回同一窗口，通话监控随即显示字幕并朗读；
+     * 她若抢先说话/打字，ChatService 会作废这句问候，她那轮照常回复。
+     */
+    private fun triggerLocalIncomingGreeting(callId: String, reason: String) {
+        if (!callAnswered || !isInCall() || callRecordId != callId) return
+        generation++
+        val greetingGeneration = generation
+        ttsSentLength = 0
+        lastAssistantText = ""
+        voiceManager?.setThinking(true)
+        _uiState.update { it.copy(status = VoiceCallStatus.Processing) }
+        val note = if (reason.isNotBlank()) {
+            "你打来时想说的是：「$reason」。"
+        } else {
+            "这通电话是你主动打给她的。"
+        }
+        val job = chatService.triggerVoiceCallContextReply(
+            conversationId = conversationId,
+            contextNote = note,
+            callId = callId,
+            mustReply = true,
+        )
+        incomingGreetingJob = job
+        job.invokeOnCompletion {
+            if (incomingGreetingJob === job) incomingGreetingJob = null
+            // 她已经抢先开口时 generation 已变，不把她那轮的思考状态清掉；
+            // 问候正常落盘时监控会切到朗读，这里只兜底生成失败/被作废。
+            if (callRecordId == callId && generation == greetingGeneration &&
+                _uiState.value.status == VoiceCallStatus.Processing
+            ) {
+                voiceManager?.setThinking(false)
+                _uiState.update { it.copy(status = VoiceCallStatus.Listening) }
+            }
+        }
+    }
+
+    /**
+     * PaiVoice 路径没有系统事件协议：用一条静默 text 触发后端先开口。
+     * 触发语不记字幕、不写回窗口；后端 reply_text/TTS 照常进通话界面，
+     * 生成结束只把他的回复写回同一窗口。
+     */
+    private fun triggerPaiVoiceIncomingGreeting(reason: String) {
+        val instruction = buildString {
+            append("[后台静默带入，她看不见这一段] 她刚刚接听了你打来的电话，电话已经接通。")
+            if (reason.isNotBlank()) append("你打来时想说的是：「$reason」。")
+            append(
+                "现在必须由你先开口，结合刚才的上下文自然地说一两句短话；" +
+                    "不要提这段提示，不要假装她已经先说话。"
+            )
+        }
+        suppressPaiVoiceGreetingEcho = true
+        lastTypedText = instruction
+        lastTypedAtMs = System.currentTimeMillis()
+        _uiState.update { it.copy(status = VoiceCallStatus.Processing) }
+        paiVoiceClient?.sendTextAfterStart(instruction)
+    }
+
     /** 开始录音并把麦克风分流接上（本地/PaiVoice 两条路径都录自己的声音）。 */
     private fun startCallRecorder() {
         val id = callRecordId ?: return
@@ -652,6 +783,10 @@ class VoiceCallService : Service(), KoinComponent {
         
         _uiState.update { it.copy(videoMode = next) }
         if (next != VideoMode.Off) callVideo = true
+        // 开关摄像头后，下一轮生成带的是当前语音/视频状态
+        ActiveCallContext.updateVideo(
+            conversationId.toString(), callRecordId ?: "", next != VideoMode.Off
+        )
 
         if (usePaiVoice) {
             // PaiVoice 协议：video 开关 + video_mode，帧走 frame 消息（见 startPaiVoiceFrameLoop）
@@ -810,6 +945,8 @@ class VoiceCallService : Service(), KoinComponent {
     private fun maybeTriggerVisionReply() {
         val note = pendingVisionNote ?: return
         if (!callAnswered || !isInCall() || usePaiVoice) return
+        // 接听首句还没说完时不让画面观察抢先触发第二轮
+        if (incomingGreetingJob?.isActive == true) return
         if (_uiState.value.status != VoiceCallStatus.Listening) return
         if (pendingQueue.isNotEmpty()) return
         val now = System.currentTimeMillis()
@@ -858,6 +995,15 @@ class VoiceCallService : Service(), KoinComponent {
 
                 override fun onTranscript(text: String) {
                     if (text.isBlank()) return
+                    // 接听首句的静默触发语回显：不记字幕、不挂 pending，
+                    // 只留后端生成的回复。
+                    if (suppressPaiVoiceGreetingEcho &&
+                        text.startsWith("[后台静默带入")
+                    ) {
+                        suppressPaiVoiceGreetingEcho = false
+                        lastTypedText = null
+                        return
+                    }
                     // 打字发送的回显：发送时已记行+挂 pending，这里跳过防重复
                     if (text == lastTypedText &&
                         System.currentTimeMillis() - lastTypedAtMs < 15_000
@@ -1009,7 +1155,13 @@ class VoiceCallService : Service(), KoinComponent {
             }
         }
         val history = JSONArray()
-        conv.currentMessages.takeLast(20).forEach { msg ->
+        val recentMessages = conv.currentMessages.takeLast(20)
+        // 历史里的通话时长条不混进对话消息，改拼进 system_prompt 让后端 AI 看到
+        val summaryContext = recentMessages
+            .mapNotNull { it.voiceCallSummaryContextText() }
+            .joinToString("\n\n")
+        recentMessages.forEach { msg ->
+            if (msg.voiceCallSummaryContextText() != null) return@forEach
             val text = msg.parts.filterIsInstance<UIMessagePart.Text>()
                 .joinToString("") { it.text }.trim()
             if (text.isBlank()) return@forEach
@@ -1024,9 +1176,25 @@ class VoiceCallService : Service(), KoinComponent {
         val context = JSONObject()
             .put("conversation_id", conversationId.toString())
             .put("messages", history)
-        val systemPrompt = conv.customSystemPrompt?.takeIf { it.isNotBlank() }
+        val baseSystemPrompt = conv.customSystemPrompt?.takeIf { it.isNotBlank() }
             ?: assistant?.systemPrompt?.takeIf { it.isNotBlank() }
-        systemPrompt?.let { context.put("system_prompt", it) }
+        // 后端接通时一次性收到：历史通话条 + 当前通话状态（语音/视频、计时从 00:00 开始），
+        // 让他知道这会儿是在打电话、回复按通话来
+        val systemPrompt = listOfNotNull(
+            baseSystemPrompt,
+            summaryContext.takeIf { it.isNotBlank() },
+            ActiveCallContext.connectedPromptForBackend(
+                video = _uiState.value.isVideoOn,
+                incoming = callIncoming,
+            ).trim(),
+            if (callIncoming && incomingReason.isNotBlank()) {
+                "这通电话是你主动打给她的，你打来时想说的是：「$incomingReason」。" +
+                    "她接听后由你先开口，不要等她先说话。"
+            } else {
+                null
+            },
+        ).joinToString("\n\n")
+        if (systemPrompt.isNotBlank()) context.put("system_prompt", systemPrompt)
         return chat to context
     }
 
@@ -1358,6 +1526,8 @@ class VoiceCallService : Service(), KoinComponent {
                 }
                 if (_uiState.value.status != VoiceCallStatus.Listening) continue
                 if (pendingQueue.isNotEmpty()) continue
+                // 接听首句生成中先攒着动向，不并发触发第二轮回复
+                if (incomingGreetingJob?.isActive == true) continue
                 val now = System.currentTimeMillis()
                 if (now - lastContextTriggerAtMs < 15_000) continue
                 synchronized(pendingContextNotes) { pendingContextNotes.clear() }

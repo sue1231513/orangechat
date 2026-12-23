@@ -99,8 +99,9 @@ class VoiceCallManager(
     private var ttsSentenceCount = 0
     private var ttsStateJobs: List<Job> = emptyList()
 
-    // markdown/thinking/代码过滤：只播纯正文，状态跨增量 chunk 保留
-    private val speechFilter = SpeechTextFilter()
+    // markdown/thinking/代码过滤：只播纯正文，状态跨增量 chunk 保留；
+    // ElevenLabs 情绪标签（[happy] 等）保留送 TTS 演出来，字幕那边会去掉
+    private val speechFilter = SpeechTextFilter(keepEmotionTags = true)
     private var filterGeneration = -1
 
     // 尾句补播：增量 chunk 不能逐块 flush（会把半句话切成碎片逐片合成，

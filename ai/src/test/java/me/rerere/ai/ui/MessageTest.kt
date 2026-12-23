@@ -713,6 +713,43 @@ class MessageTest {
         assertTrue(assistantParts[2] is UIMessagePart.Image)
     }
 
+    // ==================== Voice call summary context Tests ====================
+
+    @Test
+    fun `systemContextText should merge later call summary bar into system context`() {
+        val messages = listOf(
+            UIMessage.system("base prompt"),
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("hi"))),
+            UIMessage(
+                role = MessageRole.SYSTEM,
+                parts = listOf(UIMessagePart.Text("语音通话 03:24")),
+                annotations = listOf(
+                    UIMessageAnnotation.VoiceCallSummary(
+                        durationSeconds = 204,
+                        video = false,
+                        incoming = false,
+                        endedBy = "user",
+                    )
+                ),
+            ),
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("刚才电话里说的还记得吗"))),
+        )
+
+        val system = messages.systemContextText()
+
+        // 第一条 SYSTEM 和历史中间的通话时长条都要进系统上下文，不能只取第一条
+        assertTrue(system.contains("base prompt"))
+        assertTrue(system.contains("语音通话 03:24"))
+        assertTrue(system.contains("她挂断的"))
+        assertTrue(system.contains("不是她新说的话"))
+    }
+
+    @Test
+    fun `voiceCallSummaryContextText should be null for normal messages`() {
+        val message = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("hi")))
+        assertEquals(null, message.voiceCallSummaryContextText())
+    }
+
     // ==================== Helper Functions ====================
 
     private fun createTestMessages(count: Int): List<UIMessage> {

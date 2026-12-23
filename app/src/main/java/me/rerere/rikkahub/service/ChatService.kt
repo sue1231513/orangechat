@@ -26,7 +26,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Clock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -637,7 +640,15 @@ class ChatService(
         incoming: Boolean = false,
         endedBy: String = "user",
         delayMs: Long = 0,
+        // 她挂断/拒接/取消时为 true：通话条落盘后紧接着触发他一轮聊天回复，
+        // 让他明确知道电话已经结束，而不是只把灰字条塞进上下文等她下一句。
+        notifyReply: Boolean = false,
+        // true = 接通过后挂断；false = 响铃阶段拒接/取消/超时。
+        callAnswered: Boolean = false,
     ) {
+        // 事件时刻在调用当下记：她挂断后立刻打字的话，那轮聊天已经带上通话条上下文，
+        // 后面这轮挂断回复就不再重复冒出来。
+        val eventAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
         val message = UIMessage(
             role = MessageRole.SYSTEM,
             parts = listOf(UIMessagePart.Text(text)),
@@ -647,6 +658,7 @@ class ChatService(
                     video = video,
                     incoming = incoming,
                     endedBy = endedBy,
+                    answered = callAnswered,
                 )
             ),
         )
@@ -654,8 +666,22 @@ class ChatService(
             try {
                 if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
                 appendMessagesUnderLock(conversationId, listOf(message))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "appendVoiceCallSummary failed, conversationId=$conversationId", e)
+            }
+            // 通话条写失败也不能吞掉挂断回复：事件细节会另外静默带进生成。
+            if (notifyReply) {
+                generateVoiceCallEndedReply(
+                    conversationId = conversationId,
+                    answered = callAnswered,
+                    durationSeconds = durationSeconds,
+                    video = video,
+                    incoming = incoming,
+                    endedBy = endedBy,
+                    eventAt = eventAt,
+                )
             }
         }
     }
@@ -882,6 +908,8 @@ class ChatService(
                         append(xinchaoContext)
                     }
                     append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
+                    // 若这会儿正在通话，让他知道语音/视频和已通时长，回复按通话来
+                    append(me.rerere.rikkahub.voice.ActiveCallContext.promptFor(conversationId.toString()))
                     // 照心潮小机手册：信号原样进系统层，这是他自己的情绪，
                     // 身体的天气不是指令；要不要开口由他决定，不想动只回「·」。
                     appendLine()
@@ -1027,8 +1055,10 @@ class ChatService(
         // 视频画面观察（VisionChain 描述）：他本来就看得见，可以自然提画面，
         // 不套实时动向那套「不要说我看到你」的监控腔禁令
         videoObservation: Boolean = false,
-    ) {
-        appScope.launch(Dispatchers.IO) {
+        // 她刚接听他打来的电话：这一轮必须由他先开口，不能回「·」沉默。
+        mustReply: Boolean = false,
+    ): Job {
+        return appScope.launch(Dispatchers.IO) {
             try {
                 val session = getOrCreateSession(conversationId)
                 session.getJob()?.let { job ->
@@ -1068,9 +1098,20 @@ class ChatService(
                         }
                     }
                     append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
+                    // 当前通话状态（语音/视频、已通时长）进系统层
+                    append(me.rerere.rikkahub.voice.ActiveCallContext.promptFor(conversationId.toString()))
                     appendLine()
                     appendLine()
-                    if (videoObservation) {
+                    if (mustReply) {
+                        append("[她刚接听了你的来电 · 后台静默带入，她看不见这一段] ")
+                        append(contextNote)
+                        append(
+                            "电话已经接通，她正在通话界面等你说话。现在必须由你先开口：" +
+                                "结合你打这通电话想说的话和刚才的上下文，自然地说一两句短话，" +
+                                "不要只回「·」或 [PASS]，不要假装她已经先说话，" +
+                                "也不要提接听事件、系统提示或后台注入。"
+                        )
+                    } else if (videoObservation) {
                         append("[视频通话画面 · 后台静默带入，她看不见这一段] ")
                         append(contextNote)
                         append(
@@ -1165,6 +1206,13 @@ class ChatService(
                     latest.messageNodes.subList(nodeCountBefore, latest.messageNodes.size)
                         .any { node -> node.messages.any { it.role == MessageRole.USER } }
                 if (userSentNew) return@launch
+                // 生成期间她已经挂断：这句通话内回复作废，
+                // 挂断后的聊天回复会另外触发，不让迟到字幕偷偷落进窗口。
+                if (callId.isNotBlank() &&
+                    !me.rerere.rikkahub.voice.ActiveCallContext.isActive(
+                        conversationId.toString(), callId
+                    )
+                ) return@launch
 
                 val aiMessage = UIMessage(
                     role = MessageRole.ASSISTANT,
@@ -1173,6 +1221,8 @@ class ChatService(
                 )
                 appendMessagesUnderLock(conversationId, listOf(aiMessage))
                 fireMemoryHooksForVoiceCall(conversationId, listOf(aiMessage))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "triggerVoiceCallContextReply failed", e)
             }
@@ -1181,120 +1231,196 @@ class ChatService(
 
         private fun debugNotify(msg: String) { Log.d(TAG, "xinchao: $msg") }
 
+    /**
+     * 兼容旧入口：她拒接 Eli 来电、或犹豫超时他取消时触发聊天回复。
+     * 新路径优先走 appendVoiceCallSummary(notifyReply=true)，保证通话条在回复前面。
+     */
     fun notifyVoiceCallDeclined(conversationId: Uuid, cancelled: Boolean = false) {
         appScope.launch(Dispatchers.IO) {
-            try {
-                val session = getOrCreateSession(conversationId)
+            generateVoiceCallEndedReply(
+                conversationId = conversationId,
+                answered = false,
+                durationSeconds = 0,
+                video = false,
+                incoming = true,
+                endedBy = if (cancelled) "timeout" else "user",
+                eventAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
+            )
+        }
+    }
 
-                // 等待当前正在进行的主生成任务（如果有）先完全结束，再读取历史、生成反馈。
-                // 1) 保证读到的对话历史是完整、最新的，不会读到 AI 还没说完那半句话的旧状态；
-                // 2) 保证后面 addProactiveMessage 追加反馈时不会跟还在跑的流式生成发生位置错位。
-                session.getJob()?.let { job ->
-                    if (job.isActive) {
-                        Log.i(TAG, "notifyVoiceCallDeclined: waiting for ongoing generation to finish, conversationId=$conversationId")
-                        job.join()
-                    }
+    /**
+     * 电话结束后触发他一轮聊天回复：她接通后挂断、响铃拒接、她打来又取消、
+     * 来电超时取消都走这里。事件只进系统层、不伪装成她说的话、不进聊天记录；
+     * 回复是普通聊天消息，原文照常进同一窗口和记忆钩子。
+     * 她挂断后已经先打字的话直接跳过，避免和她新一轮回复重复。
+     */
+    private suspend fun generateVoiceCallEndedReply(
+        conversationId: Uuid,
+        answered: Boolean,
+        durationSeconds: Long,
+        video: Boolean,
+        incoming: Boolean,
+        endedBy: String,
+        eventAt: kotlinx.datetime.LocalDateTime,
+    ) {
+        try {
+            val session = getOrCreateSession(conversationId)
+
+            // 等当前主生成结束再读历史：挂断时他可能还在说最后一句，
+            // 要让这轮回复接上完整通话原文，也避免流式写入和追加消息错位。
+            session.getJob()?.let { job ->
+                if (job.isActive) {
+                    Log.i(TAG, "generateVoiceCallEndedReply: waiting for ongoing generation, conversationId=$conversationId")
+                    job.join()
+                }
+            }
+
+            val settings = settingsStore.settingsFlow.first()
+            val currentConversation = conversationRepo.getConversationById(conversationId)
+                ?: getConversationFlow(conversationId).value
+
+            fun userMessagedAfterEvent(conversation: Conversation): Boolean =
+                conversation.currentMessages.any { message ->
+                    message.role == MessageRole.USER &&
+                        message.annotations.none { it is UIMessageAnnotation.VoiceCall } &&
+                        message.createdAt > eventAt
                 }
 
-                val settings = settingsStore.settingsFlow.first()
-                // 优先从数据库取完整对话, 避免 session 被 idle 清除后用空对话覆盖
-                val currentConversation = conversationRepo.getConversationById(conversationId)
-                    ?: getConversationFlow(conversationId).value
-                val assistant = settings.getAssistantById(currentConversation.assistantId)
-                    ?: settings.getCurrentAssistant()
-                val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
-                if (model == null) {
-                    Log.e(TAG, "notifyVoiceCallDeclined: no model found, conversationId=$conversationId")
-                    return@launch
-                }
-                val provider = model.findProvider(settings.providers)
-                if (provider == null) {
-                    Log.e(TAG, "notifyVoiceCallDeclined: no provider found, conversationId=$conversationId, modelId=${model.id}")
-                    return@launch
-                }
-                val providerHandler = providerManager.getProviderByType(provider)
+            if (userMessagedAfterEvent(currentConversation)) {
+                Log.i(TAG, "generateVoiceCallEndedReply: user already messaged after call ended, skip. conversationId=$conversationId")
+                return
+            }
 
-                val historyMessages = currentConversation.currentMessages.let {
-                    val base = if (assistant.contextMessageSize > 0) it.takeLast(assistant.contextMessageSize) else it
-                    base.map { m -> m.copy(parts = m.parts.filterNot { p -> p is UIMessagePart.Reasoning }) }
-                }
+            val assistant = settings.getAssistantById(currentConversation.assistantId)
+                ?: settings.getCurrentAssistant()
+            val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+            if (model == null) {
+                Log.e(TAG, "generateVoiceCallEndedReply: no model found, conversationId=$conversationId")
+                return
+            }
+            val provider = model.findProvider(settings.providers)
+            if (provider == null) {
+                Log.e(TAG, "generateVoiceCallEndedReply: no provider found, conversationId=$conversationId, modelId=${model.id}")
+                return
+            }
+            val providerHandler = providerManager.getProviderByType(provider)
 
-                // 记录生成开始前的消息节点数量，作为"生成期间是否有新消息插入"的判断基准
-                val nodeCountBeforeGeneration = currentConversation.messageNodes.size
-
-                val eventDescription = if (cancelled) {
-                    "[系统事件] 你刚刚主动给她打电话，她犹豫着一直没接，你等了一会儿自己取消了。请用你自己的语气自然地回应这件事，简短即可，不要提及\"系统事件\"\"工具\"等技术词汇，不要用引号或标注包裹，就当作正常聊天说一句话。"
+            val historyMessages = currentConversation.currentMessages.let {
+                val base = if (assistant.contextMessageSize > 0) {
+                    it.takeLast(assistant.contextMessageSize)
                 } else {
-                    "[系统事件] 你刚刚主动发起的语音通话邀请被用户直接挂断了（拒接，未接听）。请用你自己的语气自然地回应这件事，简短即可，不要提及\"系统事件\"\"工具\"等技术词汇，不要用引号或标注包裹，就当作正常聊天说一句话。"
+                    it
                 }
-
-                val messages = buildList {
-                    if (assistant.systemPrompt.isNotEmpty()) {
-                        add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(assistant.systemPrompt))))
-                    }
-                    addAll(historyMessages)
-                    add(UIMessage.user(eventDescription))
+                base.map { m -> m.copy(parts = m.parts.filterNot { p -> p is UIMessagePart.Reasoning }) }
+            }
+            val nodeCountBeforeGeneration = currentConversation.messageNodes.size
+            val kind = if (video) "视频通话" else "语音通话"
+            val durationText = if (durationSeconds > 0) {
+                val h = durationSeconds / 3600
+                val m = (durationSeconds % 3600) / 60
+                val sec = durationSeconds % 60
+                if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%02d:%02d".format(m, sec)
+            } else {
+                "不到 1 秒"
+            }
+            val eventDescription = when {
+                answered -> {
+                    val direction = if (incoming) "这通电话是你打给她的" else "这通电话是她打给你的"
+                    "[通话结束 · 后台静默带入，她看不见这一段] 她刚刚主动挂断了你们正在进行的$kind，" +
+                        "通话时长 $durationText，$direction。现在已经不在通话里了。" +
+                        "结合刚才通话的原文和上下文，在聊天里自然地回她一两句短话，" +
+                        "让她知道你知道她挂断了。不要假装还在通话，不要猜她为什么挂、" +
+                        "不要责怪或逼问；可以自然地留一句话或轻轻问一句。"
                 }
+                incoming && endedBy == "timeout" ->
+                    "[通话结束 · 后台静默带入，她看不见这一段] 你刚刚主动给她打$kind，" +
+                        "她犹豫着一直没接，你等了一会儿自己取消了。结合上下文在聊天里" +
+                        "自然地回她一两句短话，不要假装接通过，也不要责怪她。"
+                incoming ->
+                    "[通话结束 · 后台静默带入，她看不见这一段] 你刚刚主动给她打$kind，" +
+                        "她直接挂断拒接了，没有接听。结合上下文在聊天里自然地回她一两句短话，" +
+                        "让她知道你知道她挂了，不要假装接通过，也不要责怪或逼问。"
+                else ->
+                    "[通话结束 · 后台静默带入，她看不见这一段] 她刚刚给你打$kind，" +
+                        "但在你接听前她主动挂断取消了。结合上下文在聊天里自然地回她一两句短话，" +
+                        "让她知道你知道她打过又挂了，不要假装已经接通，也不要责怪或逼问。"
+            } + "只说正文，不要 markdown、thinking、代码、情绪标签或舞台说明，" +
+                "不要提系统事件、后台提示或工具，也不要只回「·」或 [PASS]。"
 
-                val result = providerHandler.generateText(
-                    providerSetting = provider,
-                    messages = messages,
-                    params = TextGenerationParams(
-                        model = model,
-                        temperature = assistant.temperature,
-                        topP = assistant.topP,
-                        maxTokens = assistant.maxTokens,
-                        reasoningLevel = assistant.reasoningLevel,
-                        customHeaders = buildList {
-                            addAll(assistant.customHeaders)
-                            addAll(model.customHeaders)
-                        },
-                        customBody = buildList {
-                            addAll(assistant.customBodies)
-                            addAll(model.customBodies)
-                        },
-                    ),
+            val messages = buildList {
+                if (assistant.systemPrompt.isNotEmpty()) {
+                    add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(assistant.systemPrompt))))
+                }
+                addAll(historyMessages)
+                // 事件放系统层末尾：不是她说的话，也不会存进聊天记录。
+                add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(eventDescription))))
+            }
+
+            val result = providerHandler.generateText(
+                providerSetting = provider,
+                messages = messages,
+                params = TextGenerationParams(
+                    model = model,
+                    temperature = assistant.temperature,
+                    topP = assistant.topP,
+                    maxTokens = assistant.maxTokens,
+                    reasoningLevel = assistant.reasoningLevel,
+                    customHeaders = buildList {
+                        addAll(assistant.customHeaders)
+                        addAll(model.customHeaders)
+                    },
+                    customBody = buildList {
+                        addAll(assistant.customBodies)
+                        addAll(model.customBodies)
+                    },
+                ),
+            )
+
+            val replyText = result.choices.firstOrNull()?.message?.toText()?.trim().orEmpty()
+            if (replyText.isBlank() || replyText == "·" || replyText == "[PASS]" || replyText == "[SKIP]") {
+                Log.w(TAG, "generateVoiceCallEndedReply: empty reply, conversationId=$conversationId")
+                return
+            }
+
+            val latestConversation = conversationRepo.getConversationById(conversationId)
+                ?: getConversationFlow(conversationId).value
+            val newNodesSinceStart = if (latestConversation.messageNodes.size > nodeCountBeforeGeneration) {
+                latestConversation.messageNodes.subList(
+                    nodeCountBeforeGeneration,
+                    latestConversation.messageNodes.size,
                 )
-
-                val replyText = result.choices[0].message?.toText()?.trim().orEmpty()
-                if (replyText.isBlank()) {
-                    Log.w(TAG, "notifyVoiceCallDeclined: empty reply, conversationId=$conversationId")
-                    return@launch
-                }
-
-                // 生成耗时期间，用户可能已经发了新消息 —— 这种情况下这句"被挂断了"的抱怨已经不合语境，直接放弃写入
-                val latestConversation = conversationRepo.getConversationById(conversationId)
-                    ?: getConversationFlow(conversationId).value
-                val newNodesSinceStart = if (latestConversation.messageNodes.size > nodeCountBeforeGeneration) {
-                    latestConversation.messageNodes.subList(nodeCountBeforeGeneration, latestConversation.messageNodes.size)
-                } else {
-                    emptyList()
-                }
-                val userSentNewMessage = newNodesSinceStart.any { node ->
+            } else {
+                emptyList()
+            }
+            val userSentNewMessage = userMessagedAfterEvent(latestConversation) ||
+                newNodesSinceStart.any { node ->
                     node.messages.any { it.role == MessageRole.USER }
                 }
-                if (userSentNewMessage) {
-                    Log.i(TAG, "notifyVoiceCallDeclined: user already sent a new message during generation, skip. conversationId=$conversationId")
-                    return@launch
-                }
-
-                val aiMessage = UIMessage(
-                    role = MessageRole.ASSISTANT,
-                    parts = listOf(UIMessagePart.Text(replyText))
-                )
-                addProactiveMessage(conversationId, aiMessage)
-
-                if (!isForeground.value) {
-                    val senderName = if (assistant.useAssistantAvatar) {
-                        assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
-                    } else {
-                        model.displayName
-                    }
-                    sendGenerationDoneNotification(conversationId, senderName)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "notifyVoiceCallDeclined failed, conversationId=$conversationId", e)
+            if (userSentNewMessage) {
+                Log.i(TAG, "generateVoiceCallEndedReply: user already sent a new message, skip. conversationId=$conversationId")
+                return
             }
+
+            val aiMessage = UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Text(replyText)),
+            )
+            appendMessagesUnderLock(conversationId, listOf(aiMessage))
+            fireMemoryHooksForVoiceCall(conversationId, listOf(aiMessage))
+
+            if (!isForeground.value) {
+                val senderName = if (assistant.useAssistantAvatar) {
+                    assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
+                } else {
+                    model.displayName
+                }
+                sendGenerationDoneNotification(conversationId, senderName)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "generateVoiceCallEndedReply failed, conversationId=$conversationId", e)
         }
     }
 

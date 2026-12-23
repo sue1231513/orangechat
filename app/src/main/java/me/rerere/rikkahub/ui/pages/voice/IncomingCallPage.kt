@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -37,27 +36,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
-import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.CallEnd01
-import me.rerere.hugeicons.stroke.CallIncoming01
-import me.rerere.hugeicons.stroke.Favourite
-import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
 
 private val ColorBgTop = Color(0xFF3A3A42)
 private val ColorBgBottom = Color(0xFF17171C)
-private val ColorAccept = Color(0xFF35C759)
-private val ColorDecline = Color(0xFFFF3B30)
-private val ColorPinkGlow = Color(0xFFFF9EBB)
+private val ColorAccept = Color(0xFF4ED93E)
+private val ColorDecline = Color(0xFFF6534E)
 
 /** Eli 主动来电响铃时长：超时未接，他取消。 */
 const val INCOMING_CALL_TIMEOUT_MS = 30_000L
@@ -126,18 +123,6 @@ fun IncomingCallPage(
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(ColorBgTop, ColorBgBottom)))
     ) {
-        // 参考图里的粉色爱心/星光装饰
-        Icon(HugeIcons.Favourite, null, tint = ColorPinkGlow.copy(alpha = 0.75f),
-            modifier = Modifier.align(Alignment.TopEnd).padding(top = 110.dp, end = 28.dp).size(34.dp))
-        Icon(HugeIcons.Sparkles, null, tint = ColorPinkGlow.copy(alpha = 0.7f),
-            modifier = Modifier.align(Alignment.TopStart).padding(top = 150.dp, start = 30.dp).size(26.dp))
-        Icon(HugeIcons.Favourite, null, tint = ColorPinkGlow.copy(alpha = 0.65f),
-            modifier = Modifier.align(Alignment.CenterStart).offset(y = 40.dp).padding(start = 24.dp).size(42.dp))
-        Icon(HugeIcons.Sparkles, null, tint = ColorPinkGlow.copy(alpha = 0.7f),
-            modifier = Modifier.align(Alignment.BottomEnd).padding(bottom = 150.dp, end = 30.dp).size(26.dp))
-        Icon(HugeIcons.Sparkles, null, tint = Color.White.copy(alpha = 0.85f),
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 64.dp).size(30.dp))
-
         Column(
             modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -191,10 +176,11 @@ fun IncomingCallPage(
                 Row(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(bottom = 84.dp).fillMaxWidth()
+                    modifier = Modifier.padding(bottom = 56.dp).fillMaxWidth()
                 ) {
-                    IncomingCallButton(HugeIcons.CallEnd01, "拒绝", { act(onDecline) }, ColorDecline, "拒绝")
-                    IncomingCallButton(HugeIcons.CallIncoming01, "接听", { act(onStartCall) }, ColorAccept, "接听")
+                    // 参考图：左红大圆挂断（白色听筒横放）、右绿大圆接听（白色听筒斜放）
+                    IncomingCallButton("挂断", { act(onDecline) }, ColorDecline, iconRotation = 135f)
+                    IncomingCallButton("接听", { act(onStartCall) }, ColorAccept, iconRotation = 0f)
                 }
             }
         }
@@ -203,21 +189,55 @@ fun IncomingCallPage(
 
 @Composable
 private fun IncomingCallButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    contentDescription: String,
+    label: String,
     onClick: () -> Unit,
     backgroundColor: Color,
-    label: String,
+    iconRotation: Float,
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Surface(onClick = onClick, shape = CircleShape, color = backgroundColor, modifier = Modifier.size(76.dp)) {
+        Surface(onClick = onClick, shape = CircleShape, color = backgroundColor, modifier = Modifier.size(108.dp)) {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                Icon(icon, contentDescription, tint = Color.White, modifier = Modifier.size(32.dp))
+                Icon(
+                    PhoneHandsetIcon,
+                    label,
+                    tint = Color.White,
+                    modifier = Modifier.size(54.dp).rotate(iconRotation)
+                )
             }
         }
-        Spacer(modifier = Modifier.size(10.dp))
-        Text(label, color = Color.White.copy(alpha = 0.85f), fontSize = 14.sp)
+        Spacer(modifier = Modifier.size(8.dp))
+        Text(label, color = Color.White, fontSize = 16.sp)
     }
+}
+
+/** 参考图同款白色实心听筒（斜放为接听，旋转 135° 横放为挂断）。 */
+private val PhoneHandsetIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "PhoneHandset",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(6.62f, 10.79f)
+            curveToRelative(1.44f, 2.83f, 3.76f, 5.14f, 6.59f, 6.59f)
+            lineToRelative(2.2f, -2.2f)
+            curveToRelative(0.27f, -0.27f, 0.67f, -0.36f, 1.02f, -0.24f)
+            curveToRelative(1.12f, 0.37f, 2.33f, 0.57f, 3.57f, 0.57f)
+            curveToRelative(0.55f, 0f, 1f, 0.45f, 1f, 1f)
+            verticalLineTo(20f)
+            curveToRelative(0f, 0.55f, -0.45f, 1f, -1f, 1f)
+            curveToRelative(-9.39f, 0f, -17f, -7.61f, -17f, -17f)
+            curveToRelative(0f, -0.55f, 0.45f, -1f, 1f, -1f)
+            horizontalLineToRelative(3.5f)
+            curveToRelative(0.55f, 0f, 1f, 0.45f, 1f, 1f)
+            curveToRelative(0f, 1.25f, 0.2f, 2.45f, 0.57f, 3.57f)
+            curveToRelative(0.11f, 0.35f, 0.03f, 0.74f, -0.25f, 1.02f)
+            lineToRelative(-2.2f, 2.2f)
+            close()
+        }
+    }.build()
 }
 
 private fun getVibrator(context: Context): Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

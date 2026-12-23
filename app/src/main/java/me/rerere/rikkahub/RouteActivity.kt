@@ -827,6 +827,7 @@ entry<Screen.Extensions> {
                                     startWithVideo = key.video,
                                     usePaiVoice = key.usePaiVoice,
                                     preAccepted = key.preAccepted,
+                                    incomingReason = key.incomingReason,
                                     assistantName = assistantName,
                                     assistantAvatar = assistantAvatar,
                                     onBack = { backStack.removeLastEntry(key) }
@@ -872,13 +873,14 @@ entry<Screen.Extensions> {
                                                 convId,
                                                 video = key.video,
                                                 preAccepted = true,
+                                                incomingReason = key.reason,
                                             )
                                         )
                                     },
                                     onDecline = {
                                         backStack.removeLastEntry(key)
-                                        // 聊天框留通话条（已拒绝），他再自然回一句话；
-                                        // 两步分开兜底，留条失败也不能吞掉他的回复触发
+                                        // 先留「已拒绝」通话条，再触发他回复；
+                                        // 同一顺序链落盘，回复不会跑到灰字条前面。
                                         runCatching {
                                             chatService.appendVoiceCallSummary(
                                                 conversationId = Uuid.parse(key.conversationId),
@@ -886,18 +888,15 @@ entry<Screen.Extensions> {
                                                 video = key.video,
                                                 incoming = true,
                                                 endedBy = "user",
+                                                notifyReply = true,
+                                                callAnswered = false,
                                             )
                                         }.onFailure {
-                                            Log.e(TAG, "onDecline 留通话条失败, conversationId=${key.conversationId}", it)
-                                        }
-                                        runCatching {
-                                            chatService.notifyVoiceCallDeclined(Uuid.parse(key.conversationId))
-                                        }.onFailure {
-                                            Log.e(TAG, "onDecline 触发回复失败, conversationId=${key.conversationId}", it)
+                                            Log.e(TAG, "onDecline 留通话条/触发回复失败, conversationId=${key.conversationId}", it)
                                         }
                                     },
                                     onTimeout = {
-                                        // 犹豫超时，他取消：聊天框留「对方已取消」条，再触发他的回复
+                                        // 犹豫超时，他取消：先留「对方已取消」条，再触发他的回复
                                         backStack.removeLastEntry(key)
                                         runCatching {
                                             chatService.appendVoiceCallSummary(
@@ -905,18 +904,12 @@ entry<Screen.Extensions> {
                                                 text = (if (key.video) "视频通话" else "语音通话") + " 对方已取消",
                                                 video = key.video,
                                                 incoming = true,
-                                                endedBy = "assistant",
+                                                endedBy = "timeout",
+                                                notifyReply = true,
+                                                callAnswered = false,
                                             )
                                         }.onFailure {
-                                            Log.e(TAG, "onTimeout 留通话条失败, conversationId=${key.conversationId}", it)
-                                        }
-                                        runCatching {
-                                            chatService.notifyVoiceCallDeclined(
-                                                Uuid.parse(key.conversationId),
-                                                cancelled = true,
-                                            )
-                                        }.onFailure {
-                                            Log.e(TAG, "onTimeout 触发回复失败, conversationId=${key.conversationId}", it)
+                                            Log.e(TAG, "onTimeout 留通话条/触发回复失败, conversationId=${key.conversationId}", it)
                                         }
                                     }
                                 )
@@ -1228,6 +1221,8 @@ sealed interface Screen : NavKey {
         val usePaiVoice: Boolean = false,
         // AI 主动打来、楠楠已接听：不再响铃问 AI 接不接
         val preAccepted: Boolean = false,
+        // AI 来电时他自己写的那句话，接通后带给他先开口
+        val incomingReason: String = "",
     ) : Screen
 
     /**

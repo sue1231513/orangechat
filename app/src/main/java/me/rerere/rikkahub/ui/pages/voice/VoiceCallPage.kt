@@ -88,6 +88,8 @@ fun VoiceCallPage(
     usePaiVoice: Boolean = false,
     // AI 主动打来、已接听：直接接通，不响铃问 AI
     preAccepted: Boolean = false,
+    // AI 来电时他自己写的那句话，接通后由他先开口
+    incomingReason: String = "",
     // 她上传的助手头像与名字（为空显示 Eli）
     assistantName: String = "",
     assistantAvatar: Avatar? = null,
@@ -112,6 +114,7 @@ fun VoiceCallPage(
         putExtra("video", startWithVideo)
         putExtra("paiVoice", usePaiVoice)
         putExtra("preAccepted", preAccepted)
+        putExtra("incomingReason", incomingReason)
     }
     
     val connection = remember {

@@ -825,7 +825,9 @@ sealed class UIMessageAnnotation {
         val durationSeconds: Long = 0,
         val video: Boolean = false,
         val incoming: Boolean = false,
-        val endedBy: String = "user"
+        val endedBy: String = "user",
+        // 是否接通过：接通不到 1 秒 durationSeconds 也是 0，不能误判成拒接
+        val answered: Boolean = false
     ) : UIMessageAnnotation()
 }
 
@@ -835,6 +837,56 @@ val UIMessage.isVoiceCallHidden: Boolean
 
 val UIMessage.voiceCallSummary: UIMessageAnnotation.VoiceCallSummary?
     get() = annotations.filterIsInstance<UIMessageAnnotation.VoiceCallSummary>().firstOrNull()
+
+/**
+ * 通话条（灰字时长/已拒绝/已取消）给 AI 看的上下文说法。
+ * 聊天框里只显示原文（如「语音通话 03:24」）；进上下文时补清这是
+ * 一通电话的记录、谁挂的，免得 AI 把它当成她新说的话或看不懂。
+ * 不是通话条返回 null。
+ */
+fun UIMessage.voiceCallSummaryContextText(): String? {
+    val summary = voiceCallSummary ?: return null
+    val text = toText().trim().ifBlank {
+        (if (summary.video) "视频通话" else "语音通话") +
+            if (summary.durationSeconds > 0) " ${summary.durationSeconds}秒" else ""
+    }
+    val ended = when (summary.endedBy) {
+        "user" -> when {
+            summary.answered || summary.durationSeconds > 0 -> "，她挂断的"
+            summary.incoming -> "，她挂断拒接了"
+            else -> "，她打来后在你接听前挂断取消了"
+        }
+        "assistant" -> when {
+            summary.answered || summary.durationSeconds > 0 -> "，你挂断的"
+            summary.incoming -> "，你取消了"
+            else -> "，你没有接"
+        }
+        "disconnect" -> "，连接断开结束的"
+        "timeout" -> "，超时未接"
+        else -> ""
+    }
+    val at = createdAt.toString().replace('T', ' ').take(16)
+    return "[通话记录 · 后台带入，她看不见这一段] $at，$text$ended。" +
+        "这是你们之间一通电话的记录，不是她新说的话；你知道这件事即可，不要复述这条记录。"
+}
+
+/**
+ * 把消息列表里全部 SYSTEM 消息合并成一段系统上下文。
+ *
+ * Claude/Gemini/Responses 的 system 字段只有一个，旧写法只取第一条 SYSTEM，
+ * 历史中间的通话条（SYSTEM 角色）会被直接丢掉，AI 根本看不到通话时长。
+ * 这里按顺序合并全部 SYSTEM，通话条换成 [voiceCallSummaryContextText] 的说法。
+ */
+fun List<UIMessage>.systemContextText(): String =
+    filter { it.role == MessageRole.SYSTEM }
+        .mapNotNull { message ->
+            message.voiceCallSummaryContextText()
+                ?: message.parts.filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("\n") { it.text }
+                    .trim()
+                    .takeIf { it.isNotBlank() }
+        }
+        .joinToString("\n\n")
 
 @Serializable
 data class MessageChunk(

@@ -1,7 +1,8 @@
 package me.rerere.rikkahub.voice
 
 /**
- * 通话字幕显示过滤：与朗读共用同一套规则，只显示正文。
+ * 通话字幕显示过滤：与朗读共用同一套规则，只显示正文，
+ * ElevenLabs 情绪标签（如 [happy]、[whisper]）也一并去掉，不给她看。
  * 原文不改，仍保留在同窗口上下文、记忆库和通话记录里。
  * 流式回复尚未闭合 thinking/代码块时，feed 会扣住或丢弃该段，不会先露出来。
  */
@@ -27,8 +28,14 @@ fun cleanCallDisplayText(text: String): String {
  * 流式状态机：speakStreaming 是增量 chunk 调用，围栏/标签可能被 chunk 切开，
  * 所以状态跨调用保留，chunk 末尾疑似标记前缀先扣住等下一块拼齐再判断。
  * 新一轮回复（generation 变化）或挂断时 reset()。
+ *
+ * 情绪标签：通话提示词允许 AI 在回复里加 ElevenLabs v4 情绪标签
+ * （[happy]、[whisper]、[laughs] 等英文方括号标签）。
+ * [keepEmotionTags]=true（朗读）时原样保留送 TTS，由 ElevenLabs 演出来；
+ * false（字幕显示）时整段去掉，她只看到正文。
+ * 后面紧跟 ( 的是 markdown 链接文字，不当情绪标签。
  */
-class SpeechTextFilter {
+class SpeechTextFilter(private val keepEmotionTags: Boolean = false) {
 
     private enum class Mode { NORMAL, CODE_BLOCK, INLINE_CODE, THINK_TAG, LINK_URL, IMAGE_ALT, IMAGE_URL, HTML_TAG }
 
@@ -214,6 +221,18 @@ class SpeechTextFilter {
         }
         if (ch == '[') {
             atLineStart = false
+            // ElevenLabs 情绪标签 [happy]：朗读保留送 TTS，字幕整段去掉；
+            // 后面紧跟 ( 的是链接文字，走下面链接逻辑不当标签
+            val tag = EMOTION_TAG.find(rest)
+            if (tag != null && rest.getOrNull(tag.value.length) != '(') {
+                if (keepEmotionTags) {
+                    out.append(tag.value)
+                    return tag.value.length
+                }
+                // 字幕去掉标签时连后面一个空格一起去掉，不留空缺
+                return tag.value.length +
+                    if (rest.getOrNull(tag.value.length) == ' ') 1 else 0
+            }
             return 1 // 链接文字照常输出，](url) 在下面处理
         }
         if (rest.startsWith("](")) {
@@ -278,6 +297,9 @@ class SpeechTextFilter {
 
     /** rest 是否是某个标记的未完前缀（且已到 chunk 末尾）。 */
     private fun isMarkerPrefix(rest: String): Boolean {
+        // 情绪标签被 chunk 切开（[hap | py]）：扣住拼齐再判断，
+        // 否则 [ 会先被当链接括号丢掉、happy 被念/显示出来
+        if (mode == Mode.NORMAL && EMOTION_TAG_PREFIX.matches(rest)) return true
         if (rest.length > 12) return false
         val markers = when (mode) {
             Mode.NORMAL -> NORMAL_MARKERS
@@ -307,6 +329,10 @@ class SpeechTextFilter {
         val THINK_CLOSE = listOf("</think>", "</thinking>", "</reasoning>", "</thought>")
         val NORMAL_MARKERS = THINK_OPEN + listOf("```", "~~~", "![", "](", "**", "__", "~~")
         val LINE_START_PREFIXES = setOf("-", "- ", "- [", "- [ ", "- [ ]", "- [x]", "- [X]", "+", ">")
+        // ElevenLabs 情绪标签：英文方括号，如 [happy] [whisper] [clears throat]
+        val EMOTION_TAG = Regex("^\\[[A-Za-z][A-Za-z '\\-]{0,30}\\]")
+        // 未闭合的情绪标签前缀（chunk 末尾），如 [hap
+        val EMOTION_TAG_PREFIX = Regex("^\\[[A-Za-z][A-Za-z '\\-]{0,30}$")
         val ENTITIES = mapOf(
             "&amp;" to "&", "&lt;" to "<", "&gt;" to ">",
             "&quot;" to "\"", "&#39;" to "'", "&apos;" to "'", "&nbsp;" to " "

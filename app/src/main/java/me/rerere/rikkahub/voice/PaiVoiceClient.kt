@@ -118,6 +118,9 @@ class PaiVoiceClient(
     @Volatile private var speaking = false // 用户正在说话（已发 speech_start 未发 speech_end）
     @Volatile private var generationId: Long = -1
     private var callSessionId: String? = null
+    // 接通后要立刻触发后端先开口的静默 text：等 start 发完再发，
+    // 不能抢在 start 前面被服务端当成无会话消息丢掉。
+    @Volatile private var pendingInitialText: String? = null
 
     private var audioRecord: AudioRecord? = null
     private var captureJob: Job? = null
@@ -158,6 +161,8 @@ class PaiVoiceClient(
         // 复用同一实例开新通话时清掉上一通的状态，免得 generation 对不上把音频全丢
         generationId = -1
         callSessionId = null
+        pendingInitialText = null
+        mode = "idle"
         speaking = false
         synchronized(pendingAudio) { pendingAudio.clear() }
         synchronized(preRoll) { preRoll.clear() }
@@ -191,7 +196,14 @@ class PaiVoiceClient(
                         // 服务端不看 start.video，必须单独发 video 开关（见类注释第 2 条）
                         sendJson(JSONObject().put("type", "video").put("on", true))
                     }
-                    setMode("listening")
+                    val initialText = pendingInitialText
+                    pendingInitialText = null
+                    if (!initialText.isNullOrBlank()) {
+                        sendJson(JSONObject().put("type", "text").put("text", initialText))
+                        setMode("thinking")
+                    } else {
+                        setMode("listening")
+                    }
                     startCapture()
                 }
 
@@ -201,6 +213,7 @@ class PaiVoiceClient(
                     // 旧连接的迟到回调不能动新通话的采集/播放
                     if (ws !== webSocket) return
                     webSocket = null
+                    pendingInitialText = null
                     Log.w(TAG, "连接失败: ${t.message}")
                     releaseCapture()
                     stopPlayback()
@@ -214,6 +227,7 @@ class PaiVoiceClient(
                 override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                     if (ws !== webSocket) return
                     webSocket = null
+                    pendingInitialText = null
                     releaseCapture()
                     stopPlayback()
                     releaseTrack()
@@ -232,6 +246,7 @@ class PaiVoiceClient(
     /** 挂断：先发 hangup 让服务端清掉最新帧等状态，再关连接、放麦克风。 */
     fun hangup() {
         closedByUser = true
+        pendingInitialText = null
         sendJson(JSONObject().put("type", "hangup"))
         try {
             webSocket?.close(1000, "hangup")
@@ -260,6 +275,19 @@ class PaiVoiceClient(
                 setMode("thinking")
             }
             listener.onLevel(0f)
+        }
+    }
+
+    /**
+     * 接通首句触发：连接还没 open 时先攒着，start 发完立刻补发；
+     * 已经连上则直接发。只用于后台静默触发，不记用户字幕。
+     */
+    fun sendTextAfterStart(text: String) {
+        if (text.isBlank()) return
+        if (mode == "listening" || mode == "thinking" || mode == "speaking") {
+            sendText(text)
+        } else {
+            pendingInitialText = text
         }
     }
 
