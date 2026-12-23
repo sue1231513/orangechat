@@ -33,7 +33,7 @@ object XinchaoInjector {
             val callback = onSignalForChat
             val handled = if (callback != null && signal.message.isNotBlank()) {
                 try {
-                    callback(signal.message)
+                    callback(signal.render())
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to push signal to chat: ${e.message}")
                     false
@@ -46,6 +46,8 @@ object XinchaoInjector {
                 pendingSignals.offer(signal)
                 Log.d(TAG, "Signal queued for next generation")
             }
+            // 已处理或已排队都算正确会话接受，桥才可以严格 ACK（照源码 runner.js）
+            true
         }
         Log.d(TAG, "Registered as signal listener")
     }
@@ -102,9 +104,8 @@ object XinchaoInjector {
             signals.add(s)
         }
         if (signals.isNotEmpty()) {
-            sb.append("\n[Xinchao self_signal]\n")
             for (s in signals) {
-                sb.append(s.message).append("\n")
+                sb.append("\n").append(s.render()).append("\n")
             }
             Log.d(TAG, "Injecting ${signals.size} signal(s)")
         }

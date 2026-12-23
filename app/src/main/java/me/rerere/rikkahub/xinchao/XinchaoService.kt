@@ -20,7 +20,7 @@ class XinchaoService : Service() {
         private const val TAG = "XinchaoService"
         private const val CHANNEL_ID = "xinchao_heartbeat"
         private const val NOTIFICATION_ID = 9527
-        val signalListeners = CopyOnWriteArrayList<(XinchaoBridge.BridgeSignal) -> Unit>()
+        val signalListeners = CopyOnWriteArrayList<(XinchaoBridge.BridgeSignal) -> Boolean>()
         private val recentSignals = mutableListOf<XinchaoBridge.BridgeSignal>()
         private const val MAX_RECENT = 10
         fun getRecentSignals(): List<XinchaoBridge.BridgeSignal> { synchronized(recentSignals) { return recentSignals.toList() } }
@@ -51,7 +51,9 @@ class XinchaoService : Service() {
                 if (XinchaoConfig.bridgeEnabled) {
                     val bridge = XinchaoBridge { signal ->
                         synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
-                        for (listener in signalListeners) { try { listener(signal) } catch (e: Exception) { Log.w(TAG, "Fallback signal error: ${e.message}") } }
+                        var accepted = false
+                        for (listener in signalListeners) { try { if (listener(signal)) accepted = true } catch (e: Exception) { Log.w(TAG, "Fallback signal error: ${e.message}") } }
+                        accepted
                     }
                     bridge.start()
                 }
@@ -93,8 +95,10 @@ class XinchaoService : Service() {
     private fun startBridge() {
         bridge = XinchaoBridge { signal ->
             synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
-            for (listener in signalListeners) { try { listener(signal) } catch (e: Exception) { Log.w(TAG, "Signal listener error: ${e.message}") } }
+            var accepted = false
+            for (listener in signalListeners) { try { if (listener(signal)) accepted = true } catch (e: Exception) { Log.w(TAG, "Signal listener error: ${e.message}") } }
             try { updateNotification(signal.message.take(40)) } catch (_: Exception) {}
+            accepted
         }
         bridge!!.start()
     }

@@ -26,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.datetime.toInstant
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1278,12 +1279,14 @@ addAll(localTools.getTools(assistant.localTools, me.rerere.rikkahub.data.ai.tool
 
                         // -- Xinchao: report conversation event --
             try {
-                val lastUserMsg = finalConversation.currentMessages.lastOrNull { it.role == me.rerere.ai.core.MessageRole.USER }
+                val userMsgs = finalConversation.currentMessages.filter { it.role == me.rerere.ai.core.MessageRole.USER }
                 val lastAiMsg = finalConversation.currentMessages.lastOrNull { it.role == me.rerere.ai.core.MessageRole.ASSISTANT }
                 XinchaoUplink.sendConversationEvent(
-                    userMessage = lastUserMsg?.toText() ?: "",
+                    userMessage = userMsgs.lastOrNull()?.toText() ?: "",
                     aiReply = lastAiMsg?.toText() ?: "",
-                    sessionId = conversationId.toString()
+                    sessionId = conversationId.toString(),
+                    userAtMs = userMsgs.lastOrNull()?.createdAt?.toInstant(kotlinx.datetime.TimeZone.currentSystemDefault())?.toEpochMilliseconds(),
+                    prevUserAtMs = userMsgs.dropLast(1).lastOrNull()?.createdAt?.toInstant(kotlinx.datetime.TimeZone.currentSystemDefault())?.toEpochMilliseconds()
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "Xinchao event failed", e)
