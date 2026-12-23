@@ -7,46 +7,87 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.voice.PaiVoiceConfig
+import java.util.Locale
 
 /**
  * PaiVoice 通话设置：聊天页「+」里的语音/视频通话走这个服务。
- * 地址和 token 只存在手机本地，token 只在通话开始时随 start 消息发给自己的服务器。
+ *
+ * 这里是语音通话自己的一套提供商配置（ASR/TTS/对话模型），和橘瓣聊天的
+ * 提供商完全分开，互不影响。全部只存在手机本地，密钥只在通话开始时随
+ * start 消息发给自己的 PaiVoice 服务器，不发给第三方。
+ * 注意：后端目前只读它自己的环境变量，这些配置要等后端补上读取
+ * start.providers 才真正生效（协议已经打通）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingPaiVoicePage() {
     val context = LocalContext.current
     val saved = remember { PaiVoiceConfig.load(context) }
+
+    // 服务连接
     var url by remember { mutableStateOf(saved.url) }
     var token by remember { mutableStateOf(saved.token) }
     var allowSelfSigned by remember { mutableStateOf(saved.allowSelfSignedCert) }
-    var showToken by remember { mutableStateOf(false) }
+
+    // ASR（语音转文字）
+    var asrProvider by remember { mutableStateOf(saved.asrProvider) }
+    var asrUrl by remember { mutableStateOf(saved.asrUrl) }
+    var asrApiKey by remember { mutableStateOf(saved.asrApiKey) }
+    var asrModel by remember { mutableStateOf(saved.asrModel) }
+
+    // TTS（ElevenLabs 语音合成）
+    var ttsUrl by remember { mutableStateOf(saved.ttsUrl) }
+    var ttsApiKey by remember { mutableStateOf(saved.ttsApiKey) }
+    var ttsVoiceId by remember { mutableStateOf(saved.ttsVoiceId) }
+    var ttsModel by remember { mutableStateOf(saved.ttsModel) }
+    var ttsStability by remember { mutableFloatStateOf(saved.ttsStability) }
+    var ttsSimilarityBoost by remember { mutableFloatStateOf(saved.ttsSimilarityBoost) }
+    var ttsStyle by remember { mutableFloatStateOf(saved.ttsStyle) }
+    var ttsSpeed by remember { mutableFloatStateOf(saved.ttsSpeed) }
+    var ttsUseSpeakerBoost by remember { mutableStateOf(saved.ttsUseSpeakerBoost) }
+
+    // 对话模型
+    var chatUrl by remember { mutableStateOf(saved.chatUrl) }
+    var chatApiKey by remember { mutableStateOf(saved.chatApiKey) }
+    var chatModel by remember { mutableStateOf(saved.chatModel) }
+
     var savedHint by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    // 任何一处改动都撤掉「已保存」提示，避免误以为改完就存了。
+    fun touched() {
+        savedHint = false
+    }
 
     Scaffold(
         topBar = {
@@ -66,33 +107,29 @@ fun SettingPaiVoicePage() {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                text = "聊天页「+」里的语音通话 / 视频通话会连到这里的 PaiVoice 服务。",
+                text = "聊天页「+」里的语音通话 / 视频通话会连到这里的 PaiVoice 服务。" +
+                    "下面是通话自己的一套提供商配置，和聊天里的提供商分开、互不影响；" +
+                    "密钥只存在手机本地，通话开始时发给你的服务器。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
+            // ------------------------------------------------ 服务连接
+            SectionTitle("服务连接")
+
             OutlinedTextField(
                 value = url,
-                onValueChange = { url = it; savedHint = false },
+                onValueChange = { url = it; touched() },
                 label = { Text("服务地址（wss://…）") },
                 placeholder = { Text(PaiVoiceConfig.DEFAULT_URL) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            OutlinedTextField(
+            SecretTextField(
                 value = token,
-                onValueChange = { token = it; savedHint = false },
-                label = { Text("Token（可选，服务器设了才填）") },
-                singleLine = true,
-                visualTransformation = if (showToken) VisualTransformation.None
-                else PasswordVisualTransformation(),
-                trailingIcon = {
-                    TextButton(onClick = { showToken = !showToken }) {
-                        Text(if (showToken) "隐藏" else "显示")
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
+                onValueChange = { token = it; touched() },
+                label = "Token（可选，服务器设了才填）",
             )
 
             Row(
@@ -110,10 +147,195 @@ fun SettingPaiVoicePage() {
                 }
                 Switch(
                     checked = allowSelfSigned,
-                    onCheckedChange = { allowSelfSigned = it; savedHint = false },
+                    onCheckedChange = { allowSelfSigned = it; touched() },
                 )
             }
 
+            HorizontalDivider()
+
+            // ------------------------------------------------ ASR
+            SectionTitle("ASR 语音识别")
+            Text(
+                text = "把你说的话转成文字。选 Groq 或硅基流动会自动填好默认地址和模型，" +
+                    "只需要补密钥；自定义则自己填地址和模型。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            AsrProviderOption(
+                label = "Groq",
+                selected = asrProvider == PaiVoiceConfig.ASR_PROVIDER_GROQ,
+            ) {
+                asrProvider = PaiVoiceConfig.ASR_PROVIDER_GROQ
+                asrUrl = PaiVoiceConfig.asrDefaultUrl(asrProvider)
+                asrModel = PaiVoiceConfig.asrDefaultModel(asrProvider)
+                touched()
+            }
+            AsrProviderOption(
+                label = "硅基流动",
+                selected = asrProvider == PaiVoiceConfig.ASR_PROVIDER_SILICONFLOW,
+            ) {
+                asrProvider = PaiVoiceConfig.ASR_PROVIDER_SILICONFLOW
+                asrUrl = PaiVoiceConfig.asrDefaultUrl(asrProvider)
+                asrModel = PaiVoiceConfig.asrDefaultModel(asrProvider)
+                touched()
+            }
+            AsrProviderOption(
+                label = "自定义",
+                selected = asrProvider == PaiVoiceConfig.ASR_PROVIDER_CUSTOM,
+            ) {
+                // 自定义没有默认地址/模型，保留当前填的，方便在现有基础上改。
+                asrProvider = PaiVoiceConfig.ASR_PROVIDER_CUSTOM
+                touched()
+            }
+
+            OutlinedTextField(
+                value = asrUrl,
+                onValueChange = { asrUrl = it; touched() },
+                label = { Text("ASR 接口地址") },
+                placeholder = { Text("https://…/v1") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            SecretTextField(
+                value = asrApiKey,
+                onValueChange = { asrApiKey = it; touched() },
+                label = "ASR 密钥",
+            )
+
+            OutlinedTextField(
+                value = asrModel,
+                onValueChange = { asrModel = it; touched() },
+                label = { Text("ASR 模型") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            HorizontalDivider()
+
+            // ------------------------------------------------ TTS
+            SectionTitle("TTS 语音合成（ElevenLabs）")
+            Text(
+                text = "把回复读出声。声音 ID 在 ElevenLabs 的 Voices 页面里复制。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            OutlinedTextField(
+                value = ttsUrl,
+                onValueChange = { ttsUrl = it; touched() },
+                label = { Text("TTS 接口地址") },
+                placeholder = { Text(PaiVoiceConfig.TTS_DEFAULT_URL) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            SecretTextField(
+                value = ttsApiKey,
+                onValueChange = { ttsApiKey = it; touched() },
+                label = "TTS 密钥",
+            )
+
+            OutlinedTextField(
+                value = ttsVoiceId,
+                onValueChange = { ttsVoiceId = it; touched() },
+                label = { Text("声音 ID") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            OutlinedTextField(
+                value = ttsModel,
+                onValueChange = { ttsModel = it; touched() },
+                label = { Text("TTS 模型") },
+                placeholder = { Text(PaiVoiceConfig.TTS_DEFAULT_MODEL) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            SliderRow(
+                label = "稳定性",
+                hint = "越低越有感情起伏，越高越平稳",
+                value = ttsStability,
+                valueRange = 0f..1f,
+                onValueChange = { ttsStability = it; touched() },
+            )
+            SliderRow(
+                label = "相似度",
+                hint = "越高越贴近原声音色",
+                value = ttsSimilarityBoost,
+                valueRange = 0f..1f,
+                onValueChange = { ttsSimilarityBoost = it; touched() },
+            )
+            SliderRow(
+                label = "风格",
+                hint = "风格夸张程度，0 是不夸张",
+                value = ttsStyle,
+                valueRange = 0f..1f,
+                onValueChange = { ttsStyle = it; touched() },
+            )
+            SliderRow(
+                label = "语速",
+                hint = "1.00 是原速",
+                value = ttsSpeed,
+                valueRange = 0.7f..1.2f,
+                onValueChange = { ttsSpeed = it; touched() },
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("说话人增强", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = "打开声音更清晰、更靠前。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = ttsUseSpeakerBoost,
+                    onCheckedChange = { ttsUseSpeakerBoost = it; touched() },
+                )
+            }
+
+            HorizontalDivider()
+
+            // ------------------------------------------------ 对话模型
+            SectionTitle("对话模型")
+            Text(
+                text = "通话里负责想回复的模型（OpenAI 兼容接口）。" +
+                    "留空就用服务器自己配的，填了则以这里为准。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            OutlinedTextField(
+                value = chatUrl,
+                onValueChange = { chatUrl = it; touched() },
+                label = { Text("对话模型接口地址") },
+                placeholder = { Text("https://…/v1") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            SecretTextField(
+                value = chatApiKey,
+                onValueChange = { chatApiKey = it; touched() },
+                label = "对话模型密钥",
+            )
+
+            OutlinedTextField(
+                value = chatModel,
+                onValueChange = { chatModel = it; touched() },
+                label = { Text("对话模型") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            // ------------------------------------------------ 保存
             Button(
                 onClick = {
                     PaiVoiceConfig.save(
@@ -122,12 +344,44 @@ fun SettingPaiVoicePage() {
                             url = url,
                             token = token,
                             allowSelfSignedCert = allowSelfSigned,
+                            asrProvider = asrProvider,
+                            asrUrl = asrUrl,
+                            asrApiKey = asrApiKey,
+                            asrModel = asrModel,
+                            ttsUrl = ttsUrl,
+                            ttsApiKey = ttsApiKey,
+                            ttsVoiceId = ttsVoiceId,
+                            ttsModel = ttsModel,
+                            ttsStability = ttsStability,
+                            ttsSimilarityBoost = ttsSimilarityBoost,
+                            ttsStyle = ttsStyle,
+                            ttsSpeed = ttsSpeed,
+                            ttsUseSpeakerBoost = ttsUseSpeakerBoost,
+                            chatUrl = chatUrl,
+                            chatApiKey = chatApiKey,
+                            chatModel = chatModel,
                         ),
                     )
-                    // 保存后回显真正存下的值（空地址会恢复默认）
+                    // 保存后回显真正存下的值（清空的地址/模型会恢复默认）
                     val reloaded = PaiVoiceConfig.load(context)
                     url = reloaded.url
                     token = reloaded.token
+                    asrProvider = reloaded.asrProvider
+                    asrUrl = reloaded.asrUrl
+                    asrApiKey = reloaded.asrApiKey
+                    asrModel = reloaded.asrModel
+                    ttsUrl = reloaded.ttsUrl
+                    ttsApiKey = reloaded.ttsApiKey
+                    ttsVoiceId = reloaded.ttsVoiceId
+                    ttsModel = reloaded.ttsModel
+                    ttsStability = reloaded.ttsStability
+                    ttsSimilarityBoost = reloaded.ttsSimilarityBoost
+                    ttsStyle = reloaded.ttsStyle
+                    ttsSpeed = reloaded.ttsSpeed
+                    ttsUseSpeakerBoost = reloaded.ttsUseSpeakerBoost
+                    chatUrl = reloaded.chatUrl
+                    chatApiKey = reloaded.chatApiKey
+                    chatModel = reloaded.chatModel
                     savedHint = true
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -143,5 +397,93 @@ fun SettingPaiVoicePage() {
                 )
             }
         }
+    }
+}
+
+/** 分节小标题：服务连接 / ASR / TTS / 对话模型。 */
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.primary,
+    )
+}
+
+/** ASR 提供商单选项，整行可点。 */
+@Composable
+private fun AsrProviderOption(label: String, selected: Boolean, onSelect: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onSelect)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+    }
+}
+
+/** 密钥输入框：默认密码遮罩，右侧可切换显示/隐藏，每个框各自记状态。 */
+@Composable
+private fun SecretTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+) {
+    var show by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = if (show) VisualTransformation.None
+        else PasswordVisualTransformation(),
+        trailingIcon = {
+            TextButton(onClick = { show = !show }) {
+                Text(if (show) "隐藏" else "显示")
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+/** TTS 参数滑杆行：名称 + 说明 + 当前值，下面一条滑杆。 */
+@Composable
+private fun SliderRow(
+    label: String,
+    hint: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                text = String.format(Locale.US, "%.2f", value),
+                style = MaterialTheme.typography.bodyLarge,
+            )
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+        )
     }
 }

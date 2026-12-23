@@ -49,8 +49,13 @@ private const val TAG = "PaiVoiceClient"
  * 协议要点：
  * 1. 一条 WebSocket 承载全部：二进制帧 = 上行 PCM16 小端、16kHz、单声道；
  *    文本帧 = JSON 控制消息。
- * 2. 连上后先发 {type:"start", video, sample_rate:16000[, token]}；
+ * 2. 连上后先发 {type:"start", video, sample_rate:16000[, token], providers:{...}}；
  *    服务端回 {type:"state", call_session_id, mode:"listening"}。
+ *    providers 是语音通话自己的一套提供商配置（ASR/TTS/对话模型，和橘瓣聊天
+ *    的提供商分开），密钥只随这条 start 发给自己的 PaiVoice 服务器，不发第三方。
+ *    注意：后端 PaiVoice server.py 目前只读它自己的环境变量（env），还没读
+ *    start.providers——后端补上读取逻辑之前，填的配置不会生效、仍以服务器
+ *    env 为准；这里先把协议打通，后端改完不用再改客户端。
  *    注意：start 里的 video 字段服务端并不处理，视频开关必须再单独发
  *    {type:"video", on:true}，否则服务端 call.video 一直是 false、帧会被丢掉
  *    （浏览器客户端只在通话中开摄像头时才发这条，初始开视频时是个坑，这里补上）。
@@ -151,6 +156,7 @@ class PaiVoiceClient(
                     put("video", initialVideo)
                     put("sample_rate", SAMPLE_RATE)
                     if (config.token.isNotBlank()) put("token", config.token)
+                    put("providers", providersJson())
                 })
                 if (initialVideo) {
                     // 服务端不看 start.video，必须单独发 video 开关（见类注释第 2 条）
@@ -663,6 +669,47 @@ class PaiVoiceClient(
             mode = newMode
             listener.onState(newMode, callSessionId)
         }
+    }
+
+    /**
+     * start.providers：语音通话自己的 ASR/TTS/对话模型配置，整包发给自己的服务器。
+     * 字段名按各家接口的习惯命名，后端读的时候照这个结构取：
+     * - asr：provider 是 groq/siliconflow/custom，url 是 OpenAI 兼容接口的根地址，
+     *   api_key 密钥，model 模型名。
+     * - tts：ElevenLabs，voice_id 声音 ID，voice_settings 里是
+     *   stability/similarity_boost/style/speed/use_speaker_boost，和 ElevenLabs
+     *   官方 voice_settings 字段同名，后端可直接透传。
+     * - chat：对话模型，url 是 OpenAI 兼容接口的根地址；留空的字段后端应回退到
+     *   它自己的 env 配置，不要拿空串去调接口。
+     * 再次提醒：后端 server.py 目前只读 env、还不读这里，后端补上才生效。
+     * 密钥只随 start 发给自己的服务器，绝不打日志。
+     */
+    private fun providersJson(): JSONObject = JSONObject().apply {
+        put("asr", JSONObject().apply {
+            put("provider", config.asrProvider)
+            put("url", config.asrUrl)
+            put("api_key", config.asrApiKey)
+            put("model", config.asrModel)
+        })
+        put("tts", JSONObject().apply {
+            put("provider", "elevenlabs")
+            put("url", config.ttsUrl)
+            put("api_key", config.ttsApiKey)
+            put("voice_id", config.ttsVoiceId)
+            put("model", config.ttsModel)
+            put("voice_settings", JSONObject().apply {
+                put("stability", config.ttsStability.toDouble())
+                put("similarity_boost", config.ttsSimilarityBoost.toDouble())
+                put("style", config.ttsStyle.toDouble())
+                put("speed", config.ttsSpeed.toDouble())
+                put("use_speaker_boost", config.ttsUseSpeakerBoost)
+            })
+        })
+        put("chat", JSONObject().apply {
+            put("url", config.chatUrl)
+            put("api_key", config.chatApiKey)
+            put("model", config.chatModel)
+        })
     }
 
     private fun sendJson(json: JSONObject) {

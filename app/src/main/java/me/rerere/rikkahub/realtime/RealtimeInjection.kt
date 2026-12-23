@@ -39,7 +39,7 @@ object RealtimeInjection {
 
     private const val FILE_NAME = "realtime_records.jsonl"
     private const val MAX_RECORDS = 2000          // 文件里最多留多少条，超了裁旧的
-    private const val MAX_TEXT_LEN = 300          // 单条文字截断，防上下文撑长
+    private const val MAX_TEXT_LEN = 1000         // 单条文字截断（打字最终文本记全；注入侧另有总长上限）
     private const val INJECT_WINDOW_MS = 30 * 60_000L  // 注入只带最近 30 分钟的变化
     private const val INJECT_MAX_CHARS = 1200     // 注入总长上限
     private const val DEDUPE_WINDOW_MS = 60_000L  // 同内容 1 分钟内不重复记
