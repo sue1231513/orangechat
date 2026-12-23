@@ -50,7 +50,7 @@ class XinchaoService : Service() {
                 }
                 if (XinchaoConfig.bridgeEnabled) {
                     val bridge = XinchaoBridge { signal ->
-                        synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
+                        XinchaoStatus.signal(); synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
                         var accepted = false
                         for (listener in signalListeners) { try { if (listener(signal)) accepted = true } catch (e: Exception) { Log.w(TAG, "Fallback signal error: ${e.message}") } }
                         accepted
@@ -94,7 +94,7 @@ class XinchaoService : Service() {
     }
     private fun startBridge() {
         bridge = XinchaoBridge { signal ->
-            synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
+            XinchaoStatus.signal(); synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
             var accepted = false
             for (listener in signalListeners) { try { if (listener(signal)) accepted = true } catch (e: Exception) { Log.w(TAG, "Signal listener error: ${e.message}") } }
             try { updateNotification(signal.message.take(40)) } catch (_: Exception) {}
@@ -109,7 +109,7 @@ class XinchaoService : Service() {
         }
     }
     private fun buildNotification(subtitle: String? = null): Notification {
-        return NotificationCompat.Builder(this, CHANNEL_ID).setContentTitle("Xinchao").setContentText(subtitle ?: "Connected")
+        return NotificationCompat.Builder(this, CHANNEL_ID).setContentTitle("橘瓣").setContentText("心潮后台运行中")
             .setSmallIcon(android.R.drawable.ic_dialog_info).setPriority(NotificationCompat.PRIORITY_LOW).setOngoing(true).build()
     }
     private fun updateNotification(text: String) { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text)) }

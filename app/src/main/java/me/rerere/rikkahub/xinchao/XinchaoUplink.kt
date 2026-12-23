@@ -109,7 +109,7 @@ object XinchaoUplink {
                     .post(json.toString().toRequestBody(JSON_TYPE))
                     .build()
                 client.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) Log.d(TAG, "POST $url -> ${response.code}")
+                    if (response.isSuccessful) { Log.d(TAG, "POST $url -> ${response.code}"); if (url.contains("conversation-event")) XinchaoStatus.uplink() }
                     else Log.w(TAG, "POST $url -> ${response.code}: ${response.body?.string()?.take(200)}")
                 }
             } catch (e: IOException) { Log.e(TAG, "POST $url failed: ${e.message}") }

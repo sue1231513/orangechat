@@ -783,18 +783,7 @@ class ChatService(
     }
 
 
-        private fun debugNotify(msg: String) {
-        try {
-            val notification = android.app.Notification.Builder(context, "xinchao_heartbeat")
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("Xinchao Debug")
-                .setContentText(msg)
-                .setStyle(android.app.Notification.BigTextStyle().bigText(msg))
-                .build()
-            val nm = context.getSystemService(android.app.NotificationManager::class.java)
-            nm?.notify((System.currentTimeMillis() % 100000).toInt(), notification)
-        } catch (_: Exception) {}
-    }
+        private fun debugNotify(msg: String) { Log.d(TAG, "xinchao: $msg") }
 
     fun notifyVoiceCallDeclined(conversationId: Uuid) {
         appScope.launch(Dispatchers.IO) {

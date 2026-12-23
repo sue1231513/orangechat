@@ -47,6 +47,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import me.rerere.rikkahub.xinchao.XinchaoStatus
+import me.rerere.rikkahub.xinchao.XinchaoInjector
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
 import com.dokar.sonner.ToastType
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
@@ -674,17 +679,15 @@ private fun TopBar(
                         style = MaterialTheme.typography.bodyMedium,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (model != null && provider != null) {
-                        Text(
-                            text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${model.displayName} (${provider.name})",
-                            overflow = TextOverflow.Ellipsis,
-                            maxLines = 1,
-                            color = LocalContentColor.current.copy(0.65f),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 8.sp,
-                            )
-                        )
-                    }
+                    val xinchaoState by XinchaoStatus.state.collectAsStateWithLifecycle()
+                    LaunchedEffect(Unit) { while (true) { withContext(Dispatchers.IO) { XinchaoInjector.fetchContext() }; delay(60_000) } }
+                    Text(
+                        text = (if (xinchaoState.connected) "● " else "○ ") + XinchaoStatus.text(xinchaoState) + (if (!xinchaoState.connected && xinchaoState.lastError.isNotBlank()) " · " + xinchaoState.lastError else ""),
+                        overflow = TextOverflow.Ellipsis,
+                        maxLines = 1,
+                        color = if (xinchaoState.connected) Color(0xFF2E9E5B) else Color(0xFFD9534F),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
                 }
             }
         },

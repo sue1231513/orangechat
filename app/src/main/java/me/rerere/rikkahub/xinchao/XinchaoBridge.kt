@@ -78,7 +78,7 @@ class XinchaoBridge(private val onSignal: (BridgeSignal) -> Boolean) {
                 throw IOException("bridge stream ended")
             } catch (e: Exception) {
                 if (!running) break
-                Log.w(TAG, "bridge disconnected: ${e.message}, reconnecting...")
+                XinchaoStatus.disconnected(e.message ?: "连接断开"); Log.w(TAG, "bridge disconnected: ${e.message}, reconnecting...")
             }
             if (running) delay(XinchaoConfig.SSE_RECONNECT_DELAY_MS)
         }
@@ -134,7 +134,7 @@ class XinchaoBridge(private val onSignal: (BridgeSignal) -> Boolean) {
                     when (val event = parseStreamEvent(raw)) {
                         is StreamEvent.Ignored ->
                             Log.d(TAG, "ignored stream event ${event.event}")
-                        StreamEvent.Connected -> {
+                        StreamEvent.Connected -> { XinchaoStatus.connected();
                             if (connected) throw IOException("duplicate connected event")
                             connected = true
                             Log.i(TAG, "bridge stream connected")
