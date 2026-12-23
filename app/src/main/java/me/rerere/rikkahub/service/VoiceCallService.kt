@@ -15,6 +15,12 @@ import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.datastore.findModelById
+import me.rerere.rikkahub.data.datastore.getAssistantById
+import org.json.JSONArray
+import org.json.JSONObject
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
@@ -63,6 +69,10 @@ class VoiceCallService : Service(), KoinComponent {
     private var paiVoiceClient: PaiVoiceClient? = null
     private var usePaiVoice = false
     private var paiVoiceFrameJob: Job? = null
+    // 通话字幕待写回当前窗口的一轮（用户话先到，回复完整后成对写回）
+    private var pendingCallUserText: String? = null
+    private var pendingCallReplyText: String? = null
+    private var pendingCallModelId: Uuid? = null
     private var customTtsState: CustomTtsState? = null
     private var visionChain: VisionChain? = null
     
@@ -261,6 +271,7 @@ class VoiceCallService : Service(), KoinComponent {
         // 停止语音管理器 / PaiVoice 客户端（发 hangup 并放麦克风）
         voiceManager?.stopCall()
         voiceManager = null
+        flushPendingCallTranscript()
         paiVoiceClient?.hangup()
         paiVoiceClient = null
         usePaiVoice = false
@@ -417,11 +428,15 @@ class VoiceCallService : Service(), KoinComponent {
 
     /**
      * 建 PaiVoice 客户端并把事件映射到现有通话 UI 状态（复用 VoiceCallPage）。
-     * 对话只进通话界面，不写回聊天记录——回复端在服务端，不经过 ChatService。
+     * 通话连当前聊天窗口：当前窗口模型配置 + 最近对话随 start 发给后端，
+     * 通话字幕（用户话+回复）成对写回这个窗口，挂断后打字接着聊。
      */
     private fun initPaiVoiceClient() {
+        val (chatProvider, callContext) = buildCurrentWindowCallPayload()
         paiVoiceClient = PaiVoiceClient(
             config = PaiVoiceConfig.load(this),
+            chatProvider = chatProvider,
+            callContext = callContext,
             listener = object : PaiVoiceClient.Listener {
                 override fun onState(mode: String, callSessionId: String?) {
                     _uiState.update {
@@ -439,6 +454,9 @@ class VoiceCallService : Service(), KoinComponent {
 
                 override fun onTranscript(text: String) {
                     if (text.isBlank()) return
+                    // 上一轮还没回复就来了新一轮，先把上一轮用户话写回窗口
+                    flushPendingCallTranscript()
+                    pendingCallUserText = text
                     dialogueLines.add(DialogueLine(speaker = "user", text = text))
                     updateDialogueUI()
                 }
@@ -454,7 +472,13 @@ class VoiceCallService : Service(), KoinComponent {
                     } else {
                         dialogueLines.add(DialogueLine(speaker = "assistant", text = text))
                     }
+                    pendingCallReplyText = text
                     updateDialogueUI()
+                }
+
+                override fun onGenerationEnd(generationId: Long) {
+                    // 一轮说完：用户话+回复成对写回当前窗口
+                    flushPendingCallTranscript()
                 }
 
                 override fun onObservation(text: String) {
@@ -471,6 +495,7 @@ class VoiceCallService : Service(), KoinComponent {
                 }
 
                 override fun onClosed(reason: String) {
+                    flushPendingCallTranscript()
                     // 断线不自动关界面：留在通话页显示原因，用户点挂断退出
                     _uiState.update {
                         it.copy(
@@ -499,6 +524,90 @@ class VoiceCallService : Service(), KoinComponent {
                 }
             },
         )
+    }
+
+    /** 把待写回的一轮字幕追加进当前窗口（不触发新生成）。 */
+    private fun flushPendingCallTranscript() {
+        val userText = pendingCallUserText?.takeIf { it.isNotBlank() }
+        val replyText = pendingCallReplyText?.takeIf { it.isNotBlank() }
+        pendingCallUserText = null
+        pendingCallReplyText = null
+        if (userText == null && replyText == null) return
+        if (!::conversationId.isInitialized) return
+        val messages = mutableListOf<UIMessage>()
+        userText?.let {
+            messages += UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(it)))
+        }
+        replyText?.let {
+            messages += UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Text(it)),
+                modelId = pendingCallModelId,
+            )
+        }
+        chatService.appendVoiceCallMessages(conversationId, messages)
+    }
+
+    /**
+     * 当前窗口快照：按对话所属助手解析模型（助手模型优先，否则全局默认），
+     * 连同提供商配置和最近 20 条对话一起发给后端，通话延续这个窗口聊。
+     * 密钥只随 start 发给自己的服务器，不打日志。
+     */
+    private fun buildCurrentWindowCallPayload(): Pair<JSONObject, JSONObject> {
+        val settings = settingsStore.settingsFlow.value
+        val conv = conversation.value
+        val assistant = settings.getAssistantById(conv.assistantId)
+        val modelId = assistant?.chatModelId ?: settings.chatModelId
+        val model = settings.findModelById(modelId)
+        pendingCallModelId = model?.id
+        val provider = settings.providers.firstOrNull { p -> p.models.any { it.id == modelId } }
+        val chat = JSONObject()
+        if (model != null && provider != null) {
+            chat.put("model", model.modelId)
+            assistant?.temperature?.let { chat.put("temperature", it.toDouble()) }
+            assistant?.topP?.let { chat.put("top_p", it.toDouble()) }
+            assistant?.maxTokens?.let { chat.put("max_tokens", it) }
+            when (provider) {
+                is ProviderSetting.OpenAI -> {
+                    chat.put("provider_type", "openai")
+                    chat.put("url", provider.baseUrl)
+                    chat.put("api_key", provider.apiKey)
+                    chat.put("chat_completions_path", provider.chatCompletionsPath)
+                    chat.put("use_response_api", provider.useResponseApi)
+                }
+                is ProviderSetting.Google -> {
+                    chat.put("provider_type", "google")
+                    chat.put("url", provider.baseUrl)
+                    chat.put("api_key", provider.apiKey)
+                    chat.put("vertex_ai", provider.vertexAI)
+                }
+                is ProviderSetting.Claude -> {
+                    chat.put("provider_type", "claude")
+                    chat.put("url", provider.baseUrl)
+                    chat.put("api_key", provider.apiKey)
+                }
+            }
+        }
+        val history = JSONArray()
+        conv.currentMessages.takeLast(20).forEach { msg ->
+            val text = msg.parts.filterIsInstance<UIMessagePart.Text>()
+                .joinToString("") { it.text }.trim()
+            if (text.isBlank()) return@forEach
+            val role = when (msg.role) {
+                MessageRole.USER -> "user"
+                MessageRole.ASSISTANT -> "assistant"
+                MessageRole.SYSTEM -> "system"
+                else -> return@forEach
+            }
+            history.put(JSONObject().put("role", role).put("content", text))
+        }
+        val context = JSONObject()
+            .put("conversation_id", conversationId.toString())
+            .put("messages", history)
+        val systemPrompt = conv.customSystemPrompt?.takeIf { it.isNotBlank() }
+            ?: assistant?.systemPrompt?.takeIf { it.isNotBlank() }
+        systemPrompt?.let { context.put("system_prompt", it) }
+        return chat to context
     }
 
     private fun startPaiVoiceClient() {

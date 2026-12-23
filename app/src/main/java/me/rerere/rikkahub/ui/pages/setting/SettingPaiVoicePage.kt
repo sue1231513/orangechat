@@ -42,11 +42,9 @@ import java.util.Locale
 /**
  * PaiVoice 通话设置：聊天页「+」里的语音/视频通话走这个服务。
  *
- * 这里是语音通话自己的一套提供商配置（ASR/TTS/对话模型），和橘瓣聊天的
- * 提供商完全分开，互不影响。全部只存在手机本地，密钥只在通话开始时随
- * start 消息发给自己的 PaiVoice 服务器，不发给第三方。
- * 注意：后端目前只读它自己的环境变量，这些配置要等后端补上读取
- * start.providers 才真正生效（协议已经打通）。
+ * 这里只配 ASR/TTS。对话模型不单独设置：通话连当前聊天窗口，
+ * 直接用当前窗口的模型和最近对话延续聊。全部只存在手机本地，密钥只在
+ * 通话开始时随 start 消息发给自己的 PaiVoice 服务器，不发给第三方。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,10 +74,6 @@ fun SettingPaiVoicePage() {
     var ttsSpeed by remember { mutableFloatStateOf(saved.ttsSpeed) }
     var ttsUseSpeakerBoost by remember { mutableStateOf(saved.ttsUseSpeakerBoost) }
 
-    // 对话模型
-    var chatUrl by remember { mutableStateOf(saved.chatUrl) }
-    var chatApiKey by remember { mutableStateOf(saved.chatApiKey) }
-    var chatModel by remember { mutableStateOf(saved.chatModel) }
 
     var savedHint by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -108,7 +102,7 @@ fun SettingPaiVoicePage() {
         ) {
             Text(
                 text = "聊天页「+」里的语音通话 / 视频通话会连到这里的 PaiVoice 服务。" +
-                    "下面是通话自己的一套提供商配置，和聊天里的提供商分开、互不影响；" +
+                    "对话直接用当前聊天窗口的模型、延续当前窗口的对话，不用在这里另选；" +
                     "密钥只存在手机本地，通话开始时发给你的服务器。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -301,40 +295,6 @@ fun SettingPaiVoicePage() {
                 )
             }
 
-            HorizontalDivider()
-
-            // ------------------------------------------------ 对话模型
-            SectionTitle("对话模型")
-            Text(
-                text = "通话里负责想回复的模型（OpenAI 兼容接口）。" +
-                    "留空就用服务器自己配的，填了则以这里为准。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            OutlinedTextField(
-                value = chatUrl,
-                onValueChange = { chatUrl = it; touched() },
-                label = { Text("对话模型接口地址") },
-                placeholder = { Text("https://…/v1") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            SecretTextField(
-                value = chatApiKey,
-                onValueChange = { chatApiKey = it; touched() },
-                label = "对话模型密钥",
-            )
-
-            OutlinedTextField(
-                value = chatModel,
-                onValueChange = { chatModel = it; touched() },
-                label = { Text("对话模型") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
             // ------------------------------------------------ 保存
             Button(
                 onClick = {
@@ -357,9 +317,6 @@ fun SettingPaiVoicePage() {
                             ttsStyle = ttsStyle,
                             ttsSpeed = ttsSpeed,
                             ttsUseSpeakerBoost = ttsUseSpeakerBoost,
-                            chatUrl = chatUrl,
-                            chatApiKey = chatApiKey,
-                            chatModel = chatModel,
                         ),
                     )
                     // 保存后回显真正存下的值（清空的地址/模型会恢复默认）
@@ -379,9 +336,6 @@ fun SettingPaiVoicePage() {
                     ttsStyle = reloaded.ttsStyle
                     ttsSpeed = reloaded.ttsSpeed
                     ttsUseSpeakerBoost = reloaded.ttsUseSpeakerBoost
-                    chatUrl = reloaded.chatUrl
-                    chatApiKey = reloaded.chatApiKey
-                    chatModel = reloaded.chatModel
                     savedHint = true
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -400,7 +354,7 @@ fun SettingPaiVoicePage() {
     }
 }
 
-/** 分节小标题：服务连接 / ASR / TTS / 对话模型。 */
+/** 分节小标题：服务连接 / ASR / TTS。 */
 @Composable
 private fun SectionTitle(text: String) {
     Text(

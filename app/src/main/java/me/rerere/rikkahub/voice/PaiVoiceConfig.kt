@@ -5,8 +5,8 @@ import android.content.Context
 /**
  * PaiVoice 通话配置，只存在手机本地（SharedPreferences），不进聊天记录、不上传。
  *
- * 这是语音通话自己的一套提供商配置，和橘瓣聊天里的提供商（Provider）完全分开：
- * 聊天里选的模型/密钥不会自动用到通话里，通话里填的也不会影响聊天。
+ * 这里只配 ASR/TTS。对话模型不单独设置：通话连当前聊天窗口，
+ * 由 VoiceCallService 把当前窗口的模型配置和最近对话随 start 发给服务器。
  * 密钥只在通话开始时随 start 消息发给自己的 PaiVoice 服务器（见 PaiVoiceClient），
  * 不发给任何第三方；真正去调 ASR/TTS/对话模型的是服务器。
  *
@@ -14,8 +14,8 @@ import android.content.Context
  * - 服务端地址是 WebSocket，路径由部署决定，本机默认走 /ws。
  * - token 可选：服务端设了 PAIVOICE_TOKEN 时，客户端要在 start 消息里带 token 字段，
  *   对不上服务端直接回 error: Unauthorized 并断开；没设 token 时可以不填。
- * - ASR/TTS/对话模型的配置目前服务端只读自己的环境变量（env），
- *   start 里带的 providers 还需要后端补上读取逻辑才真正生效（协议先打通）。
+ * - ASR/TTS 配置和当前窗口对话模型随 start.providers 发给后端，
+ *   后端逐字段读取，空值回退它自己的环境变量（env）。
  */
 data class PaiVoiceConfig(
     val url: String = DEFAULT_URL,
@@ -41,11 +41,6 @@ data class PaiVoiceConfig(
     val ttsSpeed: Float = 1.0f, // 语速 0.7~1.2，1.0 是原速
     val ttsUseSpeakerBoost: Boolean = true, // 说话人增强，打开声音更清晰靠前
 
-    // ---- 对话模型（通话里负责想回复的模型，OpenAI 兼容接口） ----
-    // 留空表示用服务器 env 里配的，这里填了就随 start.providers 发过去覆盖（待后端读取）。
-    val chatUrl: String = "",
-    val chatApiKey: String = "",
-    val chatModel: String = "",
 ) {
     companion object {
         const val DEFAULT_URL = "wss://45.152.65.173:8783/ws"
@@ -96,9 +91,6 @@ data class PaiVoiceConfig(
         private const val KEY_TTS_STYLE = "tts_style"
         private const val KEY_TTS_SPEED = "tts_speed"
         private const val KEY_TTS_USE_SPEAKER_BOOST = "tts_use_speaker_boost"
-        private const val KEY_CHAT_URL = "chat_url"
-        private const val KEY_CHAT_API_KEY = "chat_api_key"
-        private const val KEY_CHAT_MODEL = "chat_model"
 
         fun load(context: Context): PaiVoiceConfig {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -125,9 +117,6 @@ data class PaiVoiceConfig(
                 ttsStyle = prefs.getFloat(KEY_TTS_STYLE, 0f).coerceIn(0f, 1f),
                 ttsSpeed = prefs.getFloat(KEY_TTS_SPEED, 1.0f).coerceIn(0.7f, 1.2f),
                 ttsUseSpeakerBoost = prefs.getBoolean(KEY_TTS_USE_SPEAKER_BOOST, true),
-                chatUrl = prefs.getString(KEY_CHAT_URL, "") ?: "",
-                chatApiKey = prefs.getString(KEY_CHAT_API_KEY, "") ?: "",
-                chatModel = prefs.getString(KEY_CHAT_MODEL, "") ?: "",
             )
         }
 
@@ -161,9 +150,6 @@ data class PaiVoiceConfig(
                 .putFloat(KEY_TTS_STYLE, config.ttsStyle.coerceIn(0f, 1f))
                 .putFloat(KEY_TTS_SPEED, config.ttsSpeed.coerceIn(0.7f, 1.2f))
                 .putBoolean(KEY_TTS_USE_SPEAKER_BOOST, config.ttsUseSpeakerBoost)
-                .putString(KEY_CHAT_URL, config.chatUrl.trim())
-                .putString(KEY_CHAT_API_KEY, config.chatApiKey.trim())
-                .putString(KEY_CHAT_MODEL, config.chatModel.trim())
                 .apply()
         }
     }

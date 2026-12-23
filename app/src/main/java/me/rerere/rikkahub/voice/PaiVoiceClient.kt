@@ -51,11 +51,10 @@ private const val TAG = "PaiVoiceClient"
  *    文本帧 = JSON 控制消息。
  * 2. 连上后先发 {type:"start", video, sample_rate:16000[, token], providers:{...}}；
  *    服务端回 {type:"state", call_session_id, mode:"listening"}。
- *    providers 是语音通话自己的一套提供商配置（ASR/TTS/对话模型，和橘瓣聊天
- *    的提供商分开），密钥只随这条 start 发给自己的 PaiVoice 服务器，不发第三方。
- *    注意：后端 PaiVoice server.py 目前只读它自己的环境变量（env），还没读
- *    start.providers——后端补上读取逻辑之前，填的配置不会生效、仍以服务器
- *    env 为准；这里先把协议打通，后端改完不用再改客户端。
+ *    providers.asr/tts 是通话设置页里配的；providers.chat 由调用方传入
+ *    当前聊天窗口的模型配置，start.context 带当前窗口最近对话，通话延续
+ *    同一个窗口聊。后端逐字段读 providers，空值回退 env。
+ *    密钥只随这条 start 发给自己的 PaiVoice 服务器，不发第三方、不打日志。
  *    注意：start 里的 video 字段服务端并不处理，视频开关必须再单独发
  *    {type:"video", on:true}，否则服务端 call.video 一直是 false、帧会被丢掉
  *    （浏览器客户端只在通话中开摄像头时才发这条，初始开视频时是个坑，这里补上）。
@@ -81,12 +80,18 @@ private const val TAG = "PaiVoiceClient"
 class PaiVoiceClient(
     private val config: PaiVoiceConfig,
     private val listener: Listener,
+    // 当前聊天窗口的模型配置（providers.chat），由 VoiceCallService 按窗口解析后传入
+    private val chatProvider: JSONObject? = null,
+    // 当前聊天窗口最近对话（start.context），让通话延续这个窗口聊
+    private val callContext: JSONObject? = null,
 ) {
     interface Listener {
         /** mode: listening / thinking / speaking（与浏览器端 state 事件一致） */
         fun onState(mode: String, callSessionId: String?) {}
         fun onTranscript(text: String) {}
         fun onReplyText(text: String, generationId: Long) {}
+        /** 一轮回复完整结束（字幕可在此写回聊天窗口） */
+        fun onGenerationEnd(generationId: Long) {}
         /** 画面描述，界面可选择显示或不显示 */
         fun onObservation(text: String) {}
         fun onNothingHeard() {}
@@ -157,6 +162,7 @@ class PaiVoiceClient(
                     put("sample_rate", SAMPLE_RATE)
                     if (config.token.isNotBlank()) put("token", config.token)
                     put("providers", providersJson())
+                    callContext?.let { put("context", it) }
                 })
                 if (initialVideo) {
                     // 服务端不看 start.video，必须单独发 video 开关（见类注释第 2 条）
@@ -386,6 +392,7 @@ class PaiVoiceClient(
                 val gen = msg.optLong("generation_id", -1)
                 flushSentence(gen)
                 synchronized(pendingAudio) { pendingAudio.remove(gen) }
+                listener.onGenerationEnd(gen)
             }
             "interrupted" -> stopPlayback()
             "nothing_heard" -> {
@@ -672,16 +679,15 @@ class PaiVoiceClient(
     }
 
     /**
-     * start.providers：语音通话自己的 ASR/TTS/对话模型配置，整包发给自己的服务器。
+     * start.providers：ASR/TTS 来自通话设置，chat 是当前聊天窗口的模型配置。
      * 字段名按各家接口的习惯命名，后端读的时候照这个结构取：
      * - asr：provider 是 groq/siliconflow/custom，url 是 OpenAI 兼容接口的根地址，
      *   api_key 密钥，model 模型名。
      * - tts：ElevenLabs，voice_id 声音 ID，voice_settings 里是
      *   stability/similarity_boost/style/speed/use_speaker_boost，和 ElevenLabs
      *   官方 voice_settings 字段同名，后端可直接透传。
-     * - chat：对话模型，url 是 OpenAI 兼容接口的根地址；留空的字段后端应回退到
-     *   它自己的 env 配置，不要拿空串去调接口。
-     * 再次提醒：后端 server.py 目前只读 env、还不读这里，后端补上才生效。
+     * - chat：当前窗口模型，含 provider_type（openai/google/claude）、url、
+     *   api_key、model 等；后端逐字段读，空值回退 env，不拿空串调接口。
      * 密钥只随 start 发给自己的服务器，绝不打日志。
      */
     private fun providersJson(): JSONObject = JSONObject().apply {
@@ -705,11 +711,8 @@ class PaiVoiceClient(
                 put("use_speaker_boost", config.ttsUseSpeakerBoost)
             })
         })
-        put("chat", JSONObject().apply {
-            put("url", config.chatUrl)
-            put("api_key", config.chatApiKey)
-            put("model", config.chatModel)
-        })
+        // 对话模型用当前窗口的，不在通话设置里单独配
+        put("chat", chatProvider ?: JSONObject())
     }
 
     private fun sendJson(json: JSONObject) {

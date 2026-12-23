@@ -539,6 +539,18 @@ class ChatService(
 
     // ---- 添加主动消息 ----
 
+    /** 通话字幕写回当前窗口：一轮的用户话+回复成对追加，不触发新生成。 */
+    fun appendVoiceCallMessages(conversationId: Uuid, messages: List<UIMessage>) {
+        if (messages.isEmpty()) return
+        launchWithConversationReference(conversationId) {
+            try {
+                appendMessagesUnderLock(conversationId, messages)
+            } catch (e: Exception) {
+                Log.e(TAG, "appendVoiceCallMessages failed, conversationId=$conversationId", e)
+            }
+        }
+    }
+
     fun addProactiveMessage(conversationId: Uuid, aiMessage: UIMessage) {
         launchWithConversationReference(conversationId) {
             try {
@@ -556,6 +568,11 @@ class ChatService(
     private suspend fun appendProactiveAiMessageUnderLock(
         conversationId: Uuid,
         aiMessage: UIMessage,
+    ) = appendMessagesUnderLock(conversationId, listOf(aiMessage))
+
+    private suspend fun appendMessagesUnderLock(
+        conversationId: Uuid,
+        messages: List<UIMessage>,
     ) {
         val session = getOrCreateSession(conversationId)
 
@@ -577,7 +594,7 @@ class ChatService(
             val currentConversation = conversationRepo.getConversationById(conversationId)
                 ?: session.state.value
             val updated = currentConversation.copy(
-                messageNodes = currentConversation.messageNodes + aiMessage.toMessageNode(),
+                messageNodes = currentConversation.messageNodes + messages.map { it.toMessageNode() },
                 updateAt = java.time.Instant.now()
             )
             updateConversation(conversationId, updated)
