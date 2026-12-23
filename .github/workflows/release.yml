@@ -16,7 +16,7 @@ jobs:
           git submodule update --init --recursive
       - name: Restore debug keystore
         run: |
-          curl -fsSL http://45.152.65.173:8768/debug.keystore.enc -o /tmp/debug.keystore.enc
+          curl -fsSL http://45.152.65.173:4020/debug.keystore.enc -o /tmp/debug.keystore.enc
           openssl enc -d -aes-256-cbc -pbkdf2 -in /tmp/debug.keystore.enc -out app/debug.keystore -pass pass:${{ secrets.KEYSTORE_PASS }}
       - name: Set up JDK
         uses: actions/setup-java@v4
@@ -34,19 +34,3 @@ jobs:
           pnpm --version
           cd web-ui
           pnpm install --frozen-lockfile
-      - name: Gradle cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-cache-${{ runner.os }}-${{ hashFiles('**/*.gradle*') }}
-      - name: Gradle Build Debug
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: elian-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
