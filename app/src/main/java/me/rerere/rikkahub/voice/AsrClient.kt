@@ -34,8 +34,8 @@ import java.util.concurrent.TimeUnit
  *    发 session.update，音频 base64 走 input_audio_buffer.append，
  *    收 conversation.item.input_audio_transcription.completed/.delta。
  *
- * 地址留空时用她业务空间的北京域名拼默认路径；填了就原样用填的地址
- * （只在 realtime 协议且地址没带 model 参数时补上 ?model=）。
+ * 地址留空时用她业务空间的北京域名拼默认路径；填了保留域名，
+ * 但路径段（/inference 与 /realtime）按模型协议自动改写对齐。
  * 鉴权都是握手头 Authorization: Bearer <钥匙>。
  */
 class AsrClient(
@@ -55,19 +55,41 @@ class AsrClient(
 
     val model: String = model.trim().ifBlank { DEFAULT_MODEL }
 
-    // realtime 协议的模型（qwen3-asr 系列）或地址写了 /realtime 就走 realtime，其余走 inference
+    // 协议由模型决定，地址只决定域名：设置页预填的是 inference 地址，
+    // 用户把模型改成 qwen3-asr-flash-realtime 时若原样用预填地址，就会拿
+    // realtime 的 session.update 去连 inference 端点，服务端报
+    // Missing required parameter 'header.action' 并反复重连（2026-12-23 实测）。
+    // 已知 inference 模型同理不能连 /realtime；未知模型才按地址判断。
     // 大小写不敏感：设置页手填 Qwen3-ASR 之类也要认
-    private val useRealtimeProtocol: Boolean =
-        wsUrl.lowercase().contains("/realtime") || this.model.lowercase().startsWith("qwen3-asr")
+    private val useRealtimeProtocol: Boolean = run {
+        val m = this.model.lowercase()
+        when {
+            m.startsWith("qwen3-asr") -> true
+            m.startsWith("qwen-audio") || m.startsWith("fun-asr") ||
+                m.startsWith("paraformer") -> false
+            else -> wsUrl.lowercase().contains("/realtime")
+        }
+    }
 
     private val wsUrl: String = run {
         val filled = wsUrl.trim()
-        when {
-            filled.isNotEmpty() && useRealtimeProtocol && !filled.contains("model=") ->
-                filled + (if (filled.contains("?")) "&" else "?") + "model=" + this.model
-            filled.isNotEmpty() -> filled
-            useRealtimeProtocol -> "$DEFAULT_HOST/api-ws/v1/realtime?model=${this.model}"
-            else -> "$DEFAULT_HOST/api-ws/v1/inference"
+        if (filled.isEmpty()) {
+            if (useRealtimeProtocol) "$DEFAULT_HOST/api-ws/v1/realtime?model=${this.model}"
+            else "$DEFAULT_HOST/api-ws/v1/inference"
+        } else {
+            // 地址路径和协议对不上就改写路径段，域名/业务空间保留用户填的；
+            // 已有的 model= 参数先去掉，realtime 再按当前模型补上，免得模型对不上
+            val noModel = filled
+                .replace(Regex("([?&])model=[^&]*&?"), "$1")
+                .trimEnd('?', '&')
+            val fixed = if (useRealtimeProtocol) {
+                noModel.replace("/inference", "/realtime")
+            } else {
+                noModel.replace("/realtime", "/inference")
+            }
+            if (useRealtimeProtocol) {
+                fixed + (if (fixed.contains("?")) "&" else "?") + "model=" + this.model
+            } else fixed
         }
     }
 

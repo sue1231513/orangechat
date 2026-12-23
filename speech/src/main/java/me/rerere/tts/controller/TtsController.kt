@@ -61,7 +61,6 @@ class TtsController(
     private var lastPrefetchedIndex: Int = -1
 
     // 行为参数
-    private val chunkDelayMs = 120L
     private val prefetchCount = 4
 
     // 状态流（保留与旧版兼容的 StateFlow）
@@ -232,16 +231,29 @@ class TtsController(
         }
 
         workerJob = scope.launch {
-            _isSpeaking.update { true }
             var processedCount = _currentChunk.value
             try {
+                // worker 常驻等队列，不因队列 momentarily 空就退出：
+                // 原写法 poll 到空就 break，而 speak() 追加时若 worker 正处在
+                // break 到 finally 之间（job 还算 active），新句子入队却没人
+                // 再启动 worker，整句永远不播（播不完全）；流式通话逐句追加
+                // 正好高频踩这个竞态。常驻后空闲只置 isSpeaking=false。
                 while (isActive) {
                     if (isPaused) {
                         delay(80)
                         continue
                     }
 
-                    val chunk = queue.poll() ?: break
+                    val chunk = queue.poll()
+                    if (chunk == null) {
+                        if (_isSpeaking.value) {
+                            _isSpeaking.update { false }
+                            _playbackState.update { it.copy(status = PlaybackStatus.Ended) }
+                        }
+                        delay(60)
+                        continue
+                    }
+                    _isSpeaking.update { true }
 
                     // 更新状态（1-based）
                     _currentChunk.update { processedCount + 1 }
@@ -260,10 +272,19 @@ class TtsController(
                         awaitOrCreate(chunk, provider)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        Log.e(TAG, "Synthesis error", e)
-                        _error.update { e.message ?: "TTS synthesis error" }
-                        processedCount++
-                        continue
+                        // 合成失败先重试一次再放弃：原写法直接 continue 跳过
+                        // 这一句，网络抖一下就少播一句
+                        Log.e(TAG, "Synthesis error, retrying once", e)
+                        cache.remove(chunk.id)
+                        try {
+                            awaitOrCreate(chunk, provider)
+                        } catch (e2: Exception) {
+                            if (e2 is CancellationException) throw e2
+                            Log.e(TAG, "Synthesis error after retry", e2)
+                            _error.update { e2.message ?: "TTS synthesis error" }
+                            processedCount++
+                            continue
+                        }
                     }
 
                     // 播放
@@ -275,15 +296,12 @@ class TtsController(
                         _error.update { e.message ?: "Audio playback error" }
                     }
 
-                    if (queue.isNotEmpty()) delay(chunkDelayMs)
-
+                    // 不加句间延时：STATE_ENDED 已保证上一句播完，
+                    // 原 120ms 固定间隔只会让通话听感一顿一顿
                     processedCount++
                 }
             } finally {
                 _isSpeaking.update { false }
-                if (queue.isEmpty()) {
-                    _playbackState.update { it.copy(status = PlaybackStatus.Ended) }
-                }
             }
         }
     }

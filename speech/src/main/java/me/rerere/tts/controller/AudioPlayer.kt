@@ -67,10 +67,6 @@ class AudioPlayer(context: Context) {
         val mediaSource = ProgressiveMediaSource.Factory(dataSourceFactory)
             .createMediaSource(MediaItem.fromUri(Uri.EMPTY))
 
-        player.setMediaSource(mediaSource)
-        player.prepare()
-        player.play()
-
         _playbackState.update {
             it.copy(
                 status = PlaybackStatus.Buffering,
@@ -113,6 +109,10 @@ class AudioPlayer(context: Context) {
                     Player.STATE_IDLE -> {
                         stopPositionUpdates()
                         _playbackState.update { it.copy(status = PlaybackStatus.Idle) }
+                        // 被外部 stop 后也要恢复协程，否则 worker 卡死在这一句、
+                        // 后面排队的句子全都不播
+                        player.removeListener(this)
+                        if (cont.isActive) cont.resume(Unit)
                     }
                 }
             }
@@ -130,7 +130,12 @@ class AudioPlayer(context: Context) {
                 if (isPlaying) startPositionUpdates() else stopPositionUpdates()
             }
         }
+        // 先挂监听再 prepare/play：短音频可能很快播完，
+        // 监听挂晚了会错过 STATE_ENDED，worker 永远等不到这一句结束
         player.addListener(listener)
+        player.setMediaSource(mediaSource)
+        player.prepare()
+        player.play()
         cont.invokeOnCancellation {
             player.removeListener(listener)
             player.stop()

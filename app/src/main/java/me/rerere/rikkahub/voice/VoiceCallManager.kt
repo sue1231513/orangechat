@@ -103,6 +103,11 @@ class VoiceCallManager(
     private val speechFilter = SpeechTextFilter()
     private var filterGeneration = -1
 
+    // 尾句补播：增量 chunk 不能逐块 flush（会把半句话切成碎片逐片合成，
+    // 每片等一次 ElevenLabs 全量下载，听感就是卡卡的、播不完全）。
+    // 只 feed 分句器，停顿一小会儿没新 chunk 再 flush 尾巴。
+    private var flushJob: Job? = null
+
     private val splitter = SentenceSplitter { sentence ->
         // 流式分句回调：每句切好后立刻调橘瓣自带TTS
         ttsSentenceCount++
@@ -233,6 +238,7 @@ class VoiceCallManager(
                     debugNotify("VAD", "speechStart barge=" + barge.toString())
                     if (barge) {
                         Log.i(TAG, "Barge-in! Stopping playback")
+                        flushJob?.cancel(); flushJob = null
                         customTtsState?.stop()
                         synchronized(pendingTtsSentences) { pendingTtsSentences.clear() }
                         asr?.clearAudioBuffer()
@@ -342,6 +348,7 @@ class VoiceCallManager(
     }
 
     fun stopCall() {
+        flushJob?.cancel(); flushJob = null
         audioStreamJob?.cancel()
         audioStreamJob = null
         asrEventJob?.cancel(); asrEventJob = null
@@ -387,6 +394,7 @@ class VoiceCallManager(
         // 还没播完的上一句掐掉，最后只听得到最后一小块
         val isNewGeneration = generation != filterGeneration
         if (isNewGeneration) {
+            flushJob?.cancel(); flushJob = null
             speechFilter.reset()
             filterGeneration = generation
             customTtsState?.stop()
@@ -403,9 +411,16 @@ class VoiceCallManager(
 
         updateState { it.copy(isSpeaking = true, isThinking = false) }
 
-        // 流式分句 → 每句自动触发 TTS（通过 splitter 的回调）
+        // 流式分句 → 整句自动触发 TTS（通过 splitter 的回调）；
+        // 没凑满整句的尾巴先留在分句器里，停顿 600ms 没新 chunk 再补播，
+        // 这样碎片合并成整句合成，句间不再逐片等合成、尾句也不丢
         splitter.feed(cleanText)
-        splitter.flush()
+        flushJob?.cancel()
+        val gen = generation
+        flushJob = scope.launch {
+            delay(600)
+            if (_state.value.isActive && gen == currentGeneration) splitter.flush()
+        }
         debugNotify(
             "TTS speak",
             "sentences=" + ttsSentenceCount +
@@ -427,6 +442,7 @@ class VoiceCallManager(
      * 已切好排队的句子一并清掉，避免新回复前还播旧的。
      */
     fun interruptSpeaking() {
+        flushJob?.cancel(); flushJob = null
         customTtsState?.stop()
         synchronized(pendingTtsSentences) { pendingTtsSentences.clear() }
         splitter.reset()
