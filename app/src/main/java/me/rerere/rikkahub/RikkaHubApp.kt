@@ -153,8 +153,9 @@ class RikkaHubApp : Application() {
     private fun startXinchaoIfEnabled() {
         try {
             XinchaoConfig.init(this)
+            // 实时注入与心潮是并行线：心潮没开也要能记录/注入，不能挂在 enabled 里面
+            me.rerere.rikkahub.realtime.RealtimeInjection.init(this)
             if (XinchaoConfig.enabled) {
-                me.rerere.rikkahub.realtime.RealtimeInjection.init(this)
                 XinchaoService.start(this)
                 Log.i(TAG, "Xinchao service started")
             }

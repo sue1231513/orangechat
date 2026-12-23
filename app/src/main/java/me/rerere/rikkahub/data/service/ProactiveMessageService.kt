@@ -687,23 +687,20 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 // AI总是可以跳转，不需要allowForceJump开关
                 val shouldJump = hasJumpFlag
 
-                // 激进/主动不显示思考：剥离 Reasoning，设定/世界书不外露
-                if (aiMessage.parts.any { it is UIMessagePart.Reasoning }) {
-                    updateOrAppendAiMessage(
-                        conversationId,
-                        aiMessage.copy(parts = aiMessage.parts.filterNot { it is UIMessagePart.Reasoning })
-                    )
-                }
-                // 若移除了标记，同步更新 session 里 aiMessage 的文本 parts
-                if (rawText != replyText) {
+                // 激进/主动不显示思考：剥离 Reasoning（设定/世界书不外露）并去掉 [JUMP]，
+                // 两步合并成一次更新——分开写的话后一次会把 Reasoning 又带回来
+                val hasReasoning = aiMessage.parts.any { it is UIMessagePart.Reasoning }
+                if (hasReasoning || rawText != replyText) {
                     val cleanedAiMessage = aiMessage.copy(
-                        parts = aiMessage.parts.map { part ->
-                            if (part is UIMessagePart.Text) {
-                                UIMessagePart.Text(part.text.replace("\\[JUMP]".toRegex(RegexOption.IGNORE_CASE), "").trim())
-                            } else {
-                                part
+                        parts = aiMessage.parts
+                            .filterNot { it is UIMessagePart.Reasoning }
+                            .map { part ->
+                                if (part is UIMessagePart.Text) {
+                                    UIMessagePart.Text(part.text.replace("\\[JUMP]".toRegex(RegexOption.IGNORE_CASE), "").trim())
+                                } else {
+                                    part
+                                }
                             }
-                        }
                     )
                     updateOrAppendAiMessage(conversationId, cleanedAiMessage)
                 }

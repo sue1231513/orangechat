@@ -54,7 +54,7 @@ fun createEndVoiceCallTool(context: Context): Tool = Tool(
 
             // 在主线程执行挂断
             Handler(Looper.getMainLooper()).post {
-                VoiceCallService.stopService(context)
+                VoiceCallService.requestAiHangUp(context)
             }
 
             listOf(UIMessagePart.Text(

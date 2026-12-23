@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.realtime
 
 import android.content.Context
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -56,9 +59,35 @@ object RealtimeInjection {
             .matches(text) && noisyKeywords.any { (app + title + text).contains(it, ignoreCase = true) }
     }
 
+    // 敏感内容不记不带：验证码/动态码带数字、连续长卡号。聊天里只提「验证码」三个字不挡。
+    private val sensitiveRegex = Regex(
+        "(验证码|校验码|动态码|短信码|otp)[^0-9]{0,12}[0-9]{4,8}|[0-9]{4,8}[^0-9]{0,6}(验证码|校验码|动态码)|(?<![0-9])[0-9]{16,19}(?![0-9])",
+        RegexOption.IGNORE_CASE
+    )
+    private fun isSensitive(text: String): Boolean = sensitiveRegex.containsMatchIn(text)
+
     @Volatile private var appContext: Context? = null
     private val lock = Any()
     private val recentKeys = mutableListOf<Pair<Long, String>>()
+
+    /**
+     * 实时动向直播流：每条新记录（去重后）即时发一份给订阅者。
+     * 通话中订阅它，楠楠切 app/换页面 Eli 当下就知道，不用等她下一句话。
+     * 只发不存的动向（回橘瓣、同软件换窗口）走 emitLive，不进记录文件、
+     * 不进普通聊天的注入块，免得她切回来还被念叨。
+     */
+    private val _liveRecords = MutableSharedFlow<Record>(extraBufferCapacity = 64)
+    val liveRecords: SharedFlow<Record> = _liveRecords.asSharedFlow()
+
+    /** 只直播不落盘的动向（回橘瓣、同软件换页面窗口）。 */
+    fun emitLive(category: Category, app: String, title: String, text: String) {
+        val clean = text.trim().take(MAX_TEXT_LEN)
+        if (clean.isBlank() || isSensitive(clean)) return
+        if (category != Category.BACKEND && isNoisy(app, title, clean)) return
+        _liveRecords.tryEmit(
+            Record(atMs = System.currentTimeMillis(), category = category, app = app, title = title, text = clean)
+        )
+    }
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -69,7 +98,7 @@ object RealtimeInjection {
     /** 记录一条。任何线程可调；失败静默，绝不影响聊天。 */
     fun record(category: Category, app: String, title: String, text: String) {
         val clean = text.trim().take(MAX_TEXT_LEN)
-        if (clean.isBlank()) return
+        if (clean.isBlank() || isSensitive(clean)) return
         if (category != Category.BACKEND && isNoisy(app, title, clean)) return
         val now = System.currentTimeMillis()
         val key = category.name + "|" + app + "|" + title + "|" + clean
@@ -78,17 +107,21 @@ object RealtimeInjection {
             if (recentKeys.any { it.second == key }) return
             recentKeys.add(now to key)
             try {
-                val f = file() ?: return
-                val line = JSONObject()
-                    .put("at", now).put("cat", category.name)
-                    .put("app", app).put("title", title).put("text", clean)
-                    .toString()
-                f.appendText(line + "\n")
-                trimIfNeeded(f)
+                val f = file()
+                if (f != null) {
+                    val line = JSONObject()
+                        .put("at", now).put("cat", category.name)
+                        .put("app", app).put("title", title).put("text", clean)
+                        .toString()
+                    f.appendText(line + "\n")
+                    trimIfNeeded(f)
+                }
             } catch (_: Exception) {
                 // 记录失败不打扰任何人
             }
         }
+        // 直播给通话等实时订阅者（去重挡下的不发）
+        _liveRecords.tryEmit(Record(atMs = now, category = category, app = app, title = title, text = clean))
     }
 
     private fun trimIfNeeded(f: File) {
@@ -140,9 +173,11 @@ object RealtimeInjection {
             if (items.isEmpty()) continue
             sb.appendLine("【${cat.label}】")
             for (r in items) {
-                val where = listOf(r.app, r.title).filter { it.isNotBlank() }
+                // 别的软件的文字进系统提示前压成一行，防换行伪造小类标题/指令行
+                fun oneLine(s: String) = s.replace(Regex("\\s+"), " ").trim()
+                val where = listOf(oneLine(r.app), oneLine(r.title)).filter { it.isNotBlank() }
                     .joinToString(" · ")
-                sb.appendLine("- ${timeText(r.atMs)} $where：${r.text}")
+                sb.appendLine("- ${timeText(r.atMs)} $where：${oneLine(r.text)}")
             }
         }
         return sb.toString().trim()
@@ -163,6 +198,8 @@ object RealtimeInjection {
         try {
             appContext?.let { File(it.filesDir, CHAT_CUTOFF_FILE).writeText(now.toString()) }
         } catch (_: Exception) {}
+        // 只直播：通话中她切回来 Eli 当下知道；不落盘，普通聊天不注入这条
+        emitLive(Category.APP_SWITCH, "橘瓣", "", "回到了橘瓣")
     }
 
     private fun chatCutoffMs(): Long = try {
@@ -174,7 +211,8 @@ object RealtimeInjection {
      * 没有新记录时返回空串，不占上下文。
      * 切回橘瓣之前的聊天快照不注入（见 onReturnToOrangeChat）。
      */
-    fun injectionBlock(): String {
+    fun injectionBlock(): String = synchronized(lock) {
+        // 整段持锁：聊天与主动消息并发调用时水位只推进一次，同一批记录不重复注入
         val now = System.currentTimeMillis()
         // 只带新记录：水位之前的（尤其旧通知）注入过就不再带
         val watermark = try {
@@ -182,18 +220,23 @@ object RealtimeInjection {
         } catch (_: Exception) { 0L }
         val since = maxOf(now - INJECT_WINDOW_MS, watermark + 1)
         val queried = query(since, limit = 40)
-        if (queried.isEmpty()) return ""
+        if (queried.isEmpty()) return@synchronized ""
         // 本次带走的推进水位，下次只带更新的（被切回截断挡下的聊天快照也算带走，不再重试注入）
         try {
             appContext?.let { File(it.filesDir, WATERMARK_FILE).writeText(queried.maxOf { r -> r.atMs }.toString()) }
         } catch (_: Exception) {}
         val cutoff = chatCutoffMs()
         val records = queried.filterNot { it.category == Category.CHAT && it.atMs <= cutoff }
-        if (records.isEmpty()) return ""
+        if (records.isEmpty()) return@synchronized ""
         val body = format(records)
-        if (body.isBlank()) return ""
-        val trimmed = if (body.length > INJECT_MAX_CHARS) body.takeLast(INJECT_MAX_CHARS) else body
-        return "\n\n[实时信息 · 她手机上刚发生的事，后台静默带入，她看不见这一段。" +
+        if (body.isBlank()) return@synchronized ""
+        // 超长时从头整行丢弃，不从中间截断半句话/半个小类标题
+        var trimmed = body
+        while (trimmed.length > INJECT_MAX_CHARS && trimmed.contains('\n')) {
+            trimmed = trimmed.substringAfter('\n')
+        }
+        if (trimmed.length > INJECT_MAX_CHARS) trimmed = trimmed.takeLast(INJECT_MAX_CHARS)
+        "\n\n[实时信息 · 她手机上刚发生的事，后台静默带入，她看不见这一段。" +
             "这是你本来就知道的近况，自然地心里有数即可，不要逐条复述、不要说「我看到你……」式的监控腔。]\n" +
             trimmed
     }

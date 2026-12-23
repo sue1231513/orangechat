@@ -76,6 +76,7 @@ fun SettingPaiVoicePage() {
 
 
     var savedHint by remember { mutableStateOf(false) }
+    var urlError by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     // 任何一处改动都撤掉「已保存」提示，避免误以为改完就存了。
@@ -113,9 +114,15 @@ fun SettingPaiVoicePage() {
 
             OutlinedTextField(
                 value = url,
-                onValueChange = { url = it; touched() },
+                onValueChange = { url = it; urlError = false; touched() },
                 label = { Text("服务地址（wss://…）") },
                 placeholder = { Text(PaiVoiceConfig.DEFAULT_URL) },
+                supportingText = if (urlError) {
+                    { Text("地址要以 ws:// 或 wss:// 开头，留空恢复默认") }
+                } else {
+                    null
+                },
+                isError = urlError,
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -150,29 +157,50 @@ fun SettingPaiVoicePage() {
             // ------------------------------------------------ ASR
             SectionTitle("ASR 语音识别")
             Text(
-                text = "把你说的话转成文字。选 Groq 或硅基流动会自动填好默认地址和模型，" +
-                    "只需要补密钥；自定义则自己填地址和模型。",
+                text = "把你说的话转成文字。提供商、地址、模型、密钥都可以自己填，" +
+                    "选一家只是预填它家的默认地址和模型，填完还能改。" +
+                    "百炼模型随便填，比如 qwen-audio-3.1-asr-flash-streaming、" +
+                    "fun-asr-realtime、paraformer-realtime-v2、qwen3-asr-flash-realtime，" +
+                    "协议会自动适配；选百炼时通话走手机本地识别。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             AsrProviderOption(
+                label = "阿里云百炼",
+                selected = asrProvider == PaiVoiceConfig.ASR_PROVIDER_BAILIAN,
+            ) {
+                // 已选中的再点一次不能把自己改过的地址/模型冲回默认
+                if (asrProvider != PaiVoiceConfig.ASR_PROVIDER_BAILIAN) {
+                    asrProvider = PaiVoiceConfig.ASR_PROVIDER_BAILIAN
+                    asrUrl = PaiVoiceConfig.asrDefaultUrl(asrProvider)
+                    asrModel = PaiVoiceConfig.asrDefaultModel(asrProvider)
+                    touched()
+                }
+            }
+            AsrProviderOption(
                 label = "Groq",
                 selected = asrProvider == PaiVoiceConfig.ASR_PROVIDER_GROQ,
             ) {
-                asrProvider = PaiVoiceConfig.ASR_PROVIDER_GROQ
-                asrUrl = PaiVoiceConfig.asrDefaultUrl(asrProvider)
-                asrModel = PaiVoiceConfig.asrDefaultModel(asrProvider)
-                touched()
+                // 已选中的再点一次不能把自己改过的地址/模型冲回默认
+                if (asrProvider != PaiVoiceConfig.ASR_PROVIDER_GROQ) {
+                    asrProvider = PaiVoiceConfig.ASR_PROVIDER_GROQ
+                    asrUrl = PaiVoiceConfig.asrDefaultUrl(asrProvider)
+                    asrModel = PaiVoiceConfig.asrDefaultModel(asrProvider)
+                    touched()
+                }
             }
             AsrProviderOption(
                 label = "硅基流动",
                 selected = asrProvider == PaiVoiceConfig.ASR_PROVIDER_SILICONFLOW,
             ) {
-                asrProvider = PaiVoiceConfig.ASR_PROVIDER_SILICONFLOW
-                asrUrl = PaiVoiceConfig.asrDefaultUrl(asrProvider)
-                asrModel = PaiVoiceConfig.asrDefaultModel(asrProvider)
-                touched()
+                // 已选中的再点一次不能把自己改过的地址/模型冲回默认
+                if (asrProvider != PaiVoiceConfig.ASR_PROVIDER_SILICONFLOW) {
+                    asrProvider = PaiVoiceConfig.ASR_PROVIDER_SILICONFLOW
+                    asrUrl = PaiVoiceConfig.asrDefaultUrl(asrProvider)
+                    asrModel = PaiVoiceConfig.asrDefaultModel(asrProvider)
+                    touched()
+                }
             }
             AsrProviderOption(
                 label = "自定义",
@@ -298,6 +326,17 @@ fun SettingPaiVoicePage() {
             // ------------------------------------------------ 保存
             Button(
                 onClick = {
+                    // 地址写错（比如贴成 https://）存下去通话必连不上，保存前拦住
+                    val trimmedUrl = url.trim()
+                    if (trimmedUrl.isNotEmpty() &&
+                        !trimmedUrl.startsWith("ws://") &&
+                        !trimmedUrl.startsWith("wss://")
+                    ) {
+                        urlError = true
+                        savedHint = false
+                        return@Button
+                    }
+                    urlError = false
                     PaiVoiceConfig.save(
                         context,
                         PaiVoiceConfig(
@@ -323,6 +362,7 @@ fun SettingPaiVoicePage() {
                     val reloaded = PaiVoiceConfig.load(context)
                     url = reloaded.url
                     token = reloaded.token
+                    allowSelfSigned = reloaded.allowSelfSignedCert
                     asrProvider = reloaded.asrProvider
                     asrUrl = reloaded.asrUrl
                     asrApiKey = reloaded.asrApiKey

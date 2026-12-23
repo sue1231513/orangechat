@@ -36,6 +36,26 @@ class XinchaoService : Service() {
         }
         fun stop(context: Context) { context.stopService(Intent(context, XinchaoService::class.java)) }
 
+        // 桥信号统一处理（前台服务与 fallback 共用一份，别复制两遍改漏一处）：
+        // 记状态/后端类记录/最近信号，分发给监听者，任一接受才算接受（桥才 ACK）
+        fun handleSignal(signal: XinchaoBridge.BridgeSignal): Boolean {
+            XinchaoStatus.signal()
+            me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND,
+                "心潮", signal.reason, signal.message.take(200)
+            )
+            synchronized(recentSignals) {
+                recentSignals.add(signal)
+                while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0)
+            }
+            var accepted = false
+            for (listener in signalListeners) {
+                try { if (listener(signal)) accepted = true }
+                catch (e: Exception) { Log.w(TAG, "Signal listener error: ${e.message}") }
+            }
+            return accepted
+        }
+
         // Fallback: if service can't start, run heartbeat and bridge in a global coroutine
         private var fallbackJob: Job? = null
         private fun startFallback(context: Context) {
@@ -49,13 +69,7 @@ class XinchaoService : Service() {
                     }
                 }
                 if (XinchaoConfig.bridgeEnabled) {
-                    val bridge = XinchaoBridge { signal ->
-                        XinchaoStatus.signal(); me.rerere.rikkahub.realtime.RealtimeInjection.record(me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND, "心潮", signal.reason, signal.message.take(200)); synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
-                        var accepted = false
-                        for (listener in signalListeners) { try { if (listener(signal)) accepted = true } catch (e: Exception) { Log.w(TAG, "Fallback signal error: ${e.message}") } }
-                        accepted
-                    }
-                    bridge.start()
+                    XinchaoBridge { signal -> handleSignal(signal) }.start()
                 }
             }
         }
@@ -94,10 +108,8 @@ class XinchaoService : Service() {
     }
     private fun startBridge() {
         bridge = XinchaoBridge { signal ->
-            XinchaoStatus.signal(); me.rerere.rikkahub.realtime.RealtimeInjection.record(me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND, "心潮", signal.reason, signal.message.take(200)); synchronized(recentSignals) { recentSignals.add(signal); while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0) }
-            var accepted = false
-            for (listener in signalListeners) { try { if (listener(signal)) accepted = true } catch (e: Exception) { Log.w(TAG, "Signal listener error: ${e.message}") } }
-            try { updateNotification(signal.message.take(40)) } catch (_: Exception) {}
+            val accepted = handleSignal(signal)
+            try { updateNotification() } catch (_: Exception) {}
             accepted
         }
         bridge!!.start()
@@ -108,9 +120,10 @@ class XinchaoService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
-    private fun buildNotification(subtitle: String? = null): Notification {
+    // 通知只显示固定文案，信号原文不进通知栏（隐私）
+    private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID).setContentTitle("橘瓣").setContentText("心潮后台运行中")
             .setSmallIcon(android.R.drawable.ic_dialog_info).setPriority(NotificationCompat.PRIORITY_LOW).setOngoing(true).build()
     }
-    private fun updateNotification(text: String) { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text)) }
+    private fun updateNotification() { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification()) }
 }

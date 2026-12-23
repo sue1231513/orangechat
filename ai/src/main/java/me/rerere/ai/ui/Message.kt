@@ -803,7 +803,38 @@ sealed class UIMessageAnnotation {
         val title: String,
         val url: String
     ) : UIMessageAnnotation()
+
+    /**
+     * 通话期间产生的消息（她说的话 + AI 回复原文）。
+     * 仍在同一窗口会话里：进上下文、进 Supabase/Serein 原文记录、能调工具；
+     * 只是聊天框不显示，只在通话界面字幕和通话记录里看。
+     */
+    @Serializable
+    @SerialName("voice_call")
+    data class VoiceCall(
+        val callId: String = ""
+    ) : UIMessageAnnotation()
+
+    /**
+     * 挂断后留在聊天框的通话条（像微信）：通话时长 / 已拒绝 / 已取消。
+     * endedBy: user=楠楠挂的，assistant=AI 挂的，disconnect=断线，timeout=超时未接。
+     */
+    @Serializable
+    @SerialName("voice_call_summary")
+    data class VoiceCallSummary(
+        val durationSeconds: Long = 0,
+        val video: Boolean = false,
+        val incoming: Boolean = false,
+        val endedBy: String = "user"
+    ) : UIMessageAnnotation()
 }
+
+/** 通话原文消息：聊天框隐藏，上下文/记忆原文照常保留。 */
+val UIMessage.isVoiceCallHidden: Boolean
+    get() = annotations.any { it is UIMessageAnnotation.VoiceCall }
+
+val UIMessage.voiceCallSummary: UIMessageAnnotation.VoiceCallSummary?
+    get() = annotations.filterIsInstance<UIMessageAnnotation.VoiceCallSummary>().firstOrNull()
 
 @Serializable
 data class MessageChunk(

@@ -58,6 +58,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.canResumeToolExecution
 import me.rerere.ai.ui.finishPendingTools
@@ -421,7 +422,13 @@ class ChatService(
 
     // ---- 发送消息 ----
 
-    fun sendMessage(conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true) {
+    fun sendMessage(
+        conversationId: Uuid,
+        content: List<UIMessagePart>,
+        answer: Boolean = true,
+        // 通话消息带 VoiceCall 标记：原文进同一窗口/记忆/工具链，聊天框隐藏
+        annotations: List<UIMessageAnnotation> = emptyList(),
+    ) {
         // Track last active conversation for Xinchao signal injection
         XinchaoInjector.lastActiveConversationId = conversationId
 
@@ -456,6 +463,7 @@ class ChatService(
                         messageNodes = latestConversation.messageNodes + UIMessage(
                             role = MessageRole.USER,
                             parts = processedContent,
+                            annotations = annotations,
                         ).toMessageNode(),
                     )
                     saveConversation(conversationId, newConversation)
@@ -524,7 +532,7 @@ class ChatService(
                 }
 
                 if (answer) {
-                    handleMessageComplete(conversationId)
+                    handleMessageComplete(conversationId, responseAnnotations = annotations)
                 }
 
                 _generationDoneFlow.emit(conversationId)
@@ -539,15 +547,180 @@ class ChatService(
 
     // ---- 添加主动消息 ----
 
-    /** 通话字幕写回当前窗口：一轮的用户话+回复成对追加，不触发新生成。 */
+    /**
+     * 通话字幕写回当前窗口（PaiVoice 路径）：一轮的用户话+回复成对追加，不触发新生成。
+     * 消息带 VoiceCall 标记，聊天框隐藏；同时补发和打字聊天一样的记忆钩子
+     * （插件 message_sent/message_received -> Supabase/Serein 原文、外置记忆库），
+     * 不让通话原文脱离记忆库。本地语音路径走 sendMessage，钩子本来就有。
+     */
     fun appendVoiceCallMessages(conversationId: Uuid, messages: List<UIMessage>) {
         if (messages.isEmpty()) return
         launchWithConversationReference(conversationId) {
             try {
                 appendMessagesUnderLock(conversationId, messages)
+                fireMemoryHooksForVoiceCall(conversationId, messages)
             } catch (e: Exception) {
                 Log.e(TAG, "appendVoiceCallMessages failed, conversationId=$conversationId", e)
             }
+        }
+    }
+
+    private suspend fun fireMemoryHooksForVoiceCall(conversationId: Uuid, messages: List<UIMessage>) {
+        val settings = settingsStore.settingsFlow.first()
+        val conversation = conversationRepo.getConversationById(conversationId)
+            ?: getConversationFlow(conversationId).value
+        val assistant = settings.getAssistantById(conversation.assistantId)
+            ?: settings.getCurrentAssistant()
+        val settingsRaw = settingsStore.settingsFlowRaw.first()
+        val externalMemoryConfigs = settingsRaw.externalMemories.filter {
+            it.enabled && it.id in assistant.externalMemoryIds && it.autoSaveMessages
+        }
+        messages.forEach { msg ->
+            val text = msg.parts.filterIsInstance<UIMessagePart.Text>()
+                .joinToString("\n") { it.text }.trim()
+            if (text.isBlank()) return@forEach
+            val role = when (msg.role) {
+                MessageRole.USER -> "user"
+                MessageRole.ASSISTANT -> "assistant"
+                else -> return@forEach
+            }
+            // 插件钩子（supabase_memory 等在这里把原文存进记忆库）
+            runCatching {
+                val eventData = JsonObject(
+                    mapOf(
+                        "assistant_id" to JsonPrimitive(assistant.id.toString()),
+                        "conversation_id" to JsonPrimitive(conversationId.toString()),
+                        "message" to JsonPrimitive(text),
+                        "role" to JsonPrimitive(role),
+                        "timestamp" to JsonPrimitive(System.currentTimeMillis())
+                    )
+                )
+                appScope.launch {
+                    try {
+                        pluginLoader.callEvent(
+                            if (role == "user") "message_sent" else "message_received",
+                            eventData
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "voice call memory hook failed", e)
+                    }
+                }
+            }
+            externalMemoryConfigs.forEach { config ->
+                appScope.launch {
+                    runCatching {
+                        me.rerere.rikkahub.data.service.ExternalMemoryService(config).saveMessage(
+                            assistantId = assistant.id.toString(),
+                            conversationId = conversationId.toString(),
+                            role = role,
+                            content = text,
+                        )
+                    }.onFailure {
+                        Log.w(TAG, "Failed to save voice call message to external memory ${config.name}", it)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 挂断后在聊天框留一条通话条（像微信）：谁挂的都显示。
+     * text 如「语音通话 03:24」「视频通话 对方已拒绝」；这条本身也进上下文，
+     * AI 知道刚打过电话、打了多久。
+     */
+    fun appendVoiceCallSummary(
+        conversationId: Uuid,
+        text: String,
+        durationSeconds: Long = 0,
+        video: Boolean = false,
+        incoming: Boolean = false,
+        endedBy: String = "user",
+        delayMs: Long = 0,
+    ) {
+        val message = UIMessage(
+            role = MessageRole.SYSTEM,
+            parts = listOf(UIMessagePart.Text(text)),
+            annotations = listOf(
+                UIMessageAnnotation.VoiceCallSummary(
+                    durationSeconds = durationSeconds,
+                    video = video,
+                    incoming = incoming,
+                    endedBy = endedBy,
+                )
+            ),
+        )
+        launchWithConversationReference(conversationId) {
+            try {
+                if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
+                appendMessagesUnderLock(conversationId, listOf(message))
+            } catch (e: Exception) {
+                Log.e(TAG, "appendVoiceCallSummary failed, conversationId=$conversationId", e)
+            }
+        }
+    }
+
+    data class VoiceCallAnswerDecision(val accept: Boolean, val message: String = "")
+
+    /**
+     * 楠楠突然打来电话：让 AI 知道并自己选择接不接。
+     * 带当前窗口最近上下文 + 当前时间问当前窗口模型，只回 JSON；
+     * 决定过程不写进聊天记录。模型出错/解析不了时默认接听，不把电话卡死。
+     */
+    suspend fun decideVoiceCallAnswer(conversationId: Uuid, video: Boolean): VoiceCallAnswerDecision {
+        return try {
+            val session = getOrCreateSession(conversationId)
+            session.getJob()?.let { if (it.isActive) it.join() }
+            val settings = settingsStore.settingsFlow.first()
+            val conversation = conversationRepo.getConversationById(conversationId)
+                ?: getConversationFlow(conversationId).value
+            val assistant = settings.getAssistantById(conversation.assistantId)
+                ?: settings.getCurrentAssistant()
+            val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+                ?: return VoiceCallAnswerDecision(true)
+            val provider = model.findProvider(settings.providers)
+                ?: return VoiceCallAnswerDecision(true)
+            val history = conversation.currentMessages.takeLast(20)
+                .map { m -> m.copy(parts = m.parts.filterNot { it is UIMessagePart.Reasoning }) }
+            val now = java.time.LocalDateTime.now()
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+            val event = "[系统事件] 现在是 $now。她突然给你打来${if (video) "视频" else "语音"}电话，正在响铃等你接。" +
+                "接不接由你自己决定：想接就接，不想接、没心情、想让她等一会儿，也可以不接。" +
+                "只输出一行 JSON，不要别的文字：{\"accept\":true} 或 {\"accept\":false,\"message\":\"不接时留给她的一句话\"}"
+            val messages = buildList {
+                if (assistant.systemPrompt.isNotEmpty()) {
+                    add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(assistant.systemPrompt))))
+                }
+                addAll(history)
+                add(UIMessage.user(event))
+            }
+            val result = providerManager.getProviderByType(provider).generateText(
+                providerSetting = provider,
+                messages = messages,
+                params = TextGenerationParams(
+                    model = model,
+                    temperature = assistant.temperature,
+                    topP = assistant.topP,
+                    maxTokens = 200,
+                    reasoningLevel = assistant.reasoningLevel,
+                    customHeaders = assistant.customHeaders + model.customHeaders,
+                    customBody = assistant.customBodies + model.customBodies,
+                ),
+            )
+            val reply = result.choices[0].message?.toText()?.trim().orEmpty()
+            val accept = when {
+                reply.contains("\"accept\"\s*:\s*true".toRegex()) -> true
+                reply.contains("\"accept\"\s*:\s*false".toRegex()) -> false
+                reply.contains("不接") || reply.contains("拒绝") -> false
+                else -> true
+            }
+            val message = "\"message\"\s*:\s*\"([^\"]*)\"".toRegex()
+                .find(reply)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            VoiceCallAnswerDecision(accept, message)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "decideVoiceCallAnswer failed, default accept", e)
+            VoiceCallAnswerDecision(true)
         }
     }
 
@@ -801,9 +974,157 @@ class ChatService(
     }
 
 
+    /**
+     * 通话中实时动向触发一轮通话内生成：楠楠切 app/换页面，动向只进系统层，
+     * 不补 user 触发消息（不让 Eli 以为是她说的），回复带 VoiceCall 标记
+     * 存回同一窗口（聊天框隐藏、原文进记忆钩子），通话监控会把回复念出来。
+     * 他不想开口只回「·」或 [PASS]，不显示不存记录。
+     * 调用方（VoiceCallService）保证 Eli 空闲时才触发，并做节流合并。
+     */
+    fun triggerVoiceCallContextReply(conversationId: Uuid, contextNote: String, callId: String) {
+        appScope.launch(Dispatchers.IO) {
+            try {
+                val session = getOrCreateSession(conversationId)
+                session.getJob()?.let { job ->
+                    if (job.isActive) job.join()
+                }
+                val settings = settingsStore.settingsFlow.first()
+                val currentConversation = conversationRepo.getConversationById(conversationId)
+                    ?: getConversationFlow(conversationId).value
+                val assistant = settings.getAssistantById(currentConversation.assistantId)
+                    ?: settings.getCurrentAssistant()
+                val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+                    ?: return@launch
+                val provider = model.findProvider(settings.providers) ?: return@launch
+                val providerHandler = providerManager.getProviderByType(provider)
+
+                val systemPrompt = buildString {
+                    if (assistant.systemPrompt.isNotBlank()) append(assistant.systemPrompt)
+                    if (assistant.enableMemory) {
+                        val memories = if (assistant.useGlobalMemory) {
+                            memoryRepository.getGlobalMemories()
+                        } else {
+                            memoryRepository.getMemoriesOfAssistant(assistant.id.toString())
+                        }
+                        if (memories.isNotEmpty()) {
+                            appendLine()
+                            appendLine()
+                            appendLine("**Memories**")
+                            appendLine("These are memories stored via the memory_tool that you can reference in future conversations.")
+                            appendLine("[")
+                            memories.forEachIndexed { index, memory ->
+                                appendLine("    {")
+                                appendLine("        \"id\": ${memory.id},")
+                                appendLine("        \"content\": \"${memory.content.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"")
+                                appendLine("    }${if (index < memories.size - 1) "," else ""}")
+                            }
+                            appendLine("]")
+                        }
+                    }
+                    append(me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock())
+                    appendLine()
+                    appendLine()
+                    append("[通话中的实时动向 · 后台静默带入，她看不见这一段] ")
+                    append(contextNote)
+                    append(
+                        "你们正在通话，这是你本来就知道的她此刻的动向，不是她说的话，" +
+                            "她没有在等你回复。自然地心里有数即可，不要说「我看到你……」式的监控腔；" +
+                            "想开口就简短自然地说，不想开口只回一个「·」。"
+                    )
+                }
+
+                val historyMessages = currentConversation.currentMessages.let {
+                    val base = if (assistant.contextMessageSize > 0) it.takeLast(assistant.contextMessageSize) else it
+                    base.map { m -> m.copy(parts = m.parts.filterNot { p -> p is UIMessagePart.Reasoning }) }
+                }
+                val nodeCountBefore = currentConversation.messageNodes.size
+                val messages = buildList {
+                    add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(systemPrompt))))
+                    addAll(historyMessages)
+                }
+
+                val tools = buildList {
+                    addAll(localTools.getTools(assistant.localTools, me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
+                        callerAssistantId = assistant.id.toString(),
+                        callerConversationId = conversationId.toString(),
+                    )))
+                    val systemToolsOptions = settings.systemToolsSetting.getEnabledOptions().toMutableSet()
+                    if (settings.externalMemories.any { it.enabled }) {
+                        systemToolsOptions.add(me.rerere.rikkahub.data.ai.tools.SystemToolOption.SupabaseQuery)
+                    }
+                    if (systemToolsOptions.isNotEmpty()) {
+                        val systemTools = me.rerere.rikkahub.data.ai.tools.SystemTools(context, settings)
+                        addAll(systemTools.getTools(systemToolsOptions, currentConversation.currentMessages, filesManager))
+                    }
+                    mcpManager.getAllAvailableTools().forEach { (serverId, tool) ->
+                        add(
+                            me.rerere.ai.core.Tool(
+                                name = me.rerere.rikkahub.data.ai.tools.ToolNaming.buildMcpToolName(serverId, tool.name),
+                                description = tool.description ?: "",
+                                parameters = { tool.inputSchema },
+                                needsApproval = tool.needsApproval,
+                                execute = { mcpManager.callTool(serverId, tool.name, it.jsonObject) },
+                            )
+                        )
+                    }
+                }
+
+                val params = TextGenerationParams(
+                    model = model,
+                    temperature = assistant.temperature,
+                    topP = assistant.topP,
+                    maxTokens = assistant.maxTokens,
+                    tools = tools,
+                    reasoningLevel = assistant.reasoningLevel,
+                    customHeaders = buildList {
+                        addAll(assistant.customHeaders)
+                        addAll(model.customHeaders)
+                    },
+                    customBody = buildList {
+                        addAll(assistant.customBodies)
+                        addAll(model.customBodies)
+                    },
+                )
+
+                val replyParts = StringBuilder()
+                providerHandler.streamText(
+                    providerSetting = provider,
+                    messages = messages,
+                    params = params,
+                ).collect { chunk ->
+                    val delta = chunk.choices.firstOrNull()?.delta
+                    if (delta != null) {
+                        val text = delta.toText()
+                        if (text.isNotBlank()) replyParts.append(text)
+                    }
+                }
+                val replyText = replyParts.toString().trim()
+                if (replyText.isBlank() || replyText == "·" || replyText == "[PASS]") return@launch
+
+                // 生成期间她开口/打字了：这一轮作废，她那轮的注入块已带上动向
+                val latest = conversationRepo.getConversationById(conversationId)
+                    ?: getConversationFlow(conversationId).value
+                val userSentNew = latest.messageNodes.size > nodeCountBefore &&
+                    latest.messageNodes.subList(nodeCountBefore, latest.messageNodes.size)
+                        .any { node -> node.messages.any { it.role == MessageRole.USER } }
+                if (userSentNew) return@launch
+
+                val aiMessage = UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(UIMessagePart.Text(replyText)),
+                    annotations = listOf(UIMessageAnnotation.VoiceCall(callId)),
+                )
+                appendMessagesUnderLock(conversationId, listOf(aiMessage))
+                fireMemoryHooksForVoiceCall(conversationId, listOf(aiMessage))
+            } catch (e: Exception) {
+                Log.e(TAG, "triggerVoiceCallContextReply failed", e)
+            }
+        }
+    }
+
         private fun debugNotify(msg: String) { Log.d(TAG, "xinchao: $msg") }
 
-    fun notifyVoiceCallDeclined(conversationId: Uuid) {
+    fun notifyVoiceCallDeclined(conversationId: Uuid, cancelled: Boolean = false) {
         appScope.launch(Dispatchers.IO) {
             try {
                 val session = getOrCreateSession(conversationId)
@@ -844,7 +1165,11 @@ class ChatService(
                 // 记录生成开始前的消息节点数量，作为"生成期间是否有新消息插入"的判断基准
                 val nodeCountBeforeGeneration = currentConversation.messageNodes.size
 
-                val eventDescription = "[系统事件] 你刚刚主动发起的语音通话邀请被用户直接挂断了（拒接，未接听）。请用你自己的语气自然地回应这件事，简短即可，不要提及\"系统事件\"\"工具\"等技术词汇，不要用引号或标注包裹，就当作正常聊天说一句话。"
+                val eventDescription = if (cancelled) {
+                    "[系统事件] 你刚刚主动给她打电话，她犹豫着一直没接，你等了一会儿自己取消了。请用你自己的语气自然地回应这件事，简短即可，不要提及\"系统事件\"\"工具\"等技术词汇，不要用引号或标注包裹，就当作正常聊天说一句话。"
+                } else {
+                    "[系统事件] 你刚刚主动发起的语音通话邀请被用户直接挂断了（拒接，未接听）。请用你自己的语气自然地回应这件事，简短即可，不要提及\"系统事件\"\"工具\"等技术词汇，不要用引号或标注包裹，就当作正常聊天说一句话。"
+                }
 
                 val messages = buildList {
                     if (assistant.systemPrompt.isNotEmpty()) {
@@ -1051,7 +1376,9 @@ class ChatService(
 
     private suspend fun handleMessageComplete(
         conversationId: Uuid,
-        messageRange: ClosedRange<Int>? = null
+        messageRange: ClosedRange<Int>? = null,
+        // 本轮回复要带的标记（通话回复带 VoiceCall，聊天框隐藏但原文/工具照常）
+        responseAnnotations: List<UIMessageAnnotation> = emptyList()
     ) {
         val settings = settingsStore.settingsFlow.first()
         val initialConversation = getConversationFlow(conversationId).value
@@ -1180,8 +1507,26 @@ addAll(localTools.getTools(assistant.localTools, me.rerere.rikkahub.data.ai.tool
             }.collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
+                        // 通话轮次：给本轮新生成的 assistant 消息打上通话标记（工具调用也在同一条里）
+                        val chunkMessages = if (responseAnnotations.isEmpty()) {
+                            chunk.messages
+                        } else {
+                            val anchor = chunk.messages.indexOfLast { msg ->
+                                msg.role == MessageRole.USER &&
+                                    msg.annotations.containsAll(responseAnnotations)
+                            }
+                            chunk.messages.mapIndexed { index, msg ->
+                                if (anchor >= 0 && index > anchor && msg.role == MessageRole.ASSISTANT &&
+                                    !msg.annotations.containsAll(responseAnnotations)
+                                ) {
+                                    msg.copy(annotations = msg.annotations + responseAnnotations)
+                                } else {
+                                    msg
+                                }
+                            }
+                        }
                         val updatedConversation = getConversationFlow(conversationId).value
-                            .updateCurrentMessages(chunk.messages)
+                            .updateCurrentMessages(chunkMessages)
                         updateConversation(conversationId, updatedConversation)
 
                         // 如果应用不在前台，发送 Live Update 通知

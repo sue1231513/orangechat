@@ -19,7 +19,6 @@ import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
@@ -45,7 +44,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.xinchao.XinchaoStatus
 import me.rerere.rikkahub.xinchao.XinchaoInjector
@@ -68,9 +66,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getAssistantById
-import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.service.ChatError
@@ -380,7 +376,6 @@ private fun ChatPageContent(
         Scaffold(
             topBar = {
                 TopBar(
-                    settings = setting,
                     conversation = conversation,
                     bigScreen = bigScreen,
                     drawerState = drawerState,
@@ -396,16 +391,12 @@ private fun ChatPageContent(
                     },
                     onVoiceCall = {
                         val activeId = VoiceCallService.activeConversationId.value
-                        when {
-                            activeId == null -> navController.navigate(
+                        if (activeId == null || activeId == conversation.id.toString()) {
+                            navController.navigate(
                                 Screen.VoiceCall(conversation.id.toString())
                             )
-                            activeId == conversation.id.toString() -> navController.navigate(
-                                Screen.VoiceCall(conversation.id.toString())
-                            )
-                            else -> {
-                                toaster.show("当前有通话进行中，请先挂断", type = ToastType.Warning)
-                            }
+                        } else {
+                            toaster.show("当前有通话进行中，请先挂断", type = ToastType.Warning)
                         }
                     },
                 )
@@ -420,7 +411,7 @@ private fun ChatPageContent(
                     hazeState = hazeState,
                     autoStartVoice = autoStartVoice,
                     onVoiceCall = { video ->
-                        // 「+」里的通话走 PaiVoice；已有通话时先挂断再打
+                        // 「+」里的通话走 PaiVoice；别的窗口通话中时提示先挂断
                         val activeId = VoiceCallService.activeConversationId.value
                         if (activeId == null || activeId == conversation.id.toString()) {
                             navController.navigate(
@@ -643,7 +634,6 @@ private fun ChatPageContent(
 
 @Composable
 private fun TopBar(
-    settings: Settings,
     conversation: Conversation,
     drawerState: DrawerState,
     bigScreen: Boolean,
@@ -657,6 +647,16 @@ private fun TopBar(
     val toaster = LocalToaster.current
     val titleState = useEditState<String> {
         onUpdateTitle(it)
+    }
+    // 标题下小字：心潮动态（不再显示助手名/模型名）。
+    // 每分钟拉一次此刻状态刷新标签；fetchContext 失败不改状态，
+    // 断连提示靠桥的 disconnected 回调（见 XinchaoStatus）
+    val xinchaoState by XinchaoStatus.state.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) {
+        while (true) {
+            withContext(Dispatchers.IO) { XinchaoInjector.fetchContext() }
+            delay(60_000)
+        }
     }
 
     TopAppBar(
@@ -685,19 +685,16 @@ private fun TopBar(
                 color = Color.Transparent,
             ) {
                 Column {
-                    val assistant = settings.getCurrentAssistant()
-                    val model = settings.getCurrentChatModel()
-                    val provider = model?.findProvider(providers = settings.providers, checkOverwrite = false)
                     Text(
                         text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
                         maxLines = 1,
                         style = MaterialTheme.typography.bodyMedium,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val xinchaoState by XinchaoStatus.state.collectAsStateWithLifecycle()
-                    LaunchedEffect(Unit) { while (true) { withContext(Dispatchers.IO) { XinchaoInjector.fetchContext() }; delay(60_000) } }
                     Text(
-                        text = (if (xinchaoState.connected) "● " else "○ ") + XinchaoStatus.text(xinchaoState) + (if (!xinchaoState.connected && xinchaoState.lastError.isNotBlank()) " · " + xinchaoState.lastError else ""),
+                        // XinchaoStatus.text 断连时已带 lastError，这里不再重复拼一遍
+                        text = (if (xinchaoState.connected) "● " else "○ ") +
+                            XinchaoStatus.text(xinchaoState),
                         overflow = TextOverflow.Ellipsis,
                         maxLines = 1,
                         color = if (xinchaoState.connected) Color(0xFF2E9E5B) else Color(0xFFD9534F),

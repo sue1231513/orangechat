@@ -370,6 +370,16 @@
       android:exported="false"
       android:foregroundServiceType="microphone|camera" />
 
+    <!-- Call Floating Bubble (通话悬浮球：可移动、显示通话时长、点击回通话界面) -->
+    <service
+      android:name=".service.CallFloatingBubbleService"
+      android:exported="false"
+      android:foregroundServiceType="specialUse">
+      <property
+        android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="voice call floating bubble" />
+    </service>
+
     <!-- KeepAlive Restart Receiver（提升国产 ROM 存活率） -->
     <receiver
       android:name=".service.KeepAliveRestartReceiver"

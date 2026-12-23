@@ -100,7 +100,9 @@ class RikkaNotificationListenerService : NotificationListenerService() {
             val isChat = cat == Notification.CATEGORY_MESSAGE || sbn.packageName in chatPkgs ||
                 extras.containsKey(Notification.EXTRA_MESSAGES)
             val isOngoing = sbn.notification.flags and Notification.FLAG_ONGOING_EVENT != 0
-            if (text.isNotBlank() && sbn.packageName != packageName && isChat && !isOngoing) {
+            // 分组汇总通知（"3条新消息"）与子通知重复，不记
+            val isGroupSummary = sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0
+            if (text.isNotBlank() && sbn.packageName != packageName && isChat && !isOngoing && !isGroupSummary) {
                 me.rerere.rikkahub.realtime.RealtimeInjection.record(
                     me.rerere.rikkahub.realtime.RealtimeInjection.Category.NOTIFICATION,
                     appLabel, title, text

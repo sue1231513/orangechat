@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.*
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import org.json.JSONArray
@@ -40,6 +41,10 @@ import me.rerere.rikkahub.voice.VoiceCallManagerState
 import me.rerere.rikkahub.voice.VisionChain
 import me.rerere.rikkahub.voice.PaiVoiceClient
 import me.rerere.rikkahub.voice.PaiVoiceConfig
+import me.rerere.rikkahub.voice.CallHistoryLine
+import me.rerere.rikkahub.voice.CallHistoryStore
+import me.rerere.rikkahub.voice.CallRecord
+import me.rerere.rikkahub.voice.CallRecorder
 
 private const val TAG = "VoiceCallService"
 
@@ -73,6 +78,9 @@ class VoiceCallService : Service(), KoinComponent {
     private var pendingCallUserText: String? = null
     private var pendingCallReplyText: String? = null
     private var pendingCallModelId: Uuid? = null
+    // PaiVoice 打字发送：服务端可能把文字以 transcript 回显，记住原文防重复记行/写回
+    private var lastTypedText: String? = null
+    private var lastTypedAtMs = 0L
     private var customTtsState: CustomTtsState? = null
     private var visionChain: VisionChain? = null
     
@@ -89,6 +97,17 @@ class VoiceCallService : Service(), KoinComponent {
     val conversation: StateFlow<Conversation>
         get() = chatService.getConversationFlow(conversationId)
     
+    // ========== 通话记录（历史/字幕/录音） ==========
+    private var callRecordId: String? = null
+    private var callRecorder: CallRecorder? = null
+    private var callConversationTitle = ""
+    private var callVideo = false
+    private var callIncoming = false
+    private var callAnswered = false
+    private var summaryAppended = false
+    private var answerDecisionJob: Job? = null
+    private var disconnectEnded = false
+
     // ========== 通话状态 ==========
     private var callStartTime = 0L
     private var isMuted = false
@@ -100,6 +119,11 @@ class VoiceCallService : Service(), KoinComponent {
     private var timerJob: Job? = null
     private var cameraJob: Job? = null
     private var callingMonitorJob: Job? = null
+    // 通话中实时动向（她切 app/换页面）：攒批、Eli 空闲时触发一轮通话内生成
+    private var realtimeContextJob: Job? = null
+    private val pendingContextNotes = mutableListOf<String>()
+    private var lastContextTriggerAtMs = 0L
+    private var lastAssistantMessageId: Uuid? = null
     
     // ========== 来电状态 ==========
     private var aiHungUp = false
@@ -133,7 +157,9 @@ class VoiceCallService : Service(), KoinComponent {
         serviceScope.launch {
             try {
                 customTtsState = createCustomTtsState(this@VoiceCallService, settingsStore)
-                dbg("TTS_INIT", "customTtsState created OK")
+                // 通话可能已先启动（initVoiceManager 时 TTS 还没创建完），补接入
+                customTtsState?.let { voiceManager?.attachTts(it) }
+                dbg("TTS_INIT", "customTtsState created OK available=" + customTtsState?.isAvailable?.value)
                 // TTS echo suppression is handled inside VoiceCallManager
             } catch (e: Exception) {
                 dbg("TTS_INIT", "FAILED: " + e.message)
@@ -168,6 +194,7 @@ class VoiceCallService : Service(), KoinComponent {
                 videoMode = if (intent.getBooleanExtra("video", false)) VideoMode.Live else VideoMode.Off,
                 incomingCall = isIncoming,
                 usePaiVoice = intent.getBooleanExtra("paiVoice", false),
+                preAccepted = intent.getBooleanExtra("preAccepted", false),
             )
         } catch (e: Exception) {
             Log.e(TAG, "启动通话失败", e)
@@ -195,7 +222,8 @@ class VoiceCallService : Service(), KoinComponent {
         conversationId: Uuid,
         videoMode: VideoMode = VideoMode.Off,
         incomingCall: Boolean = false,
-        usePaiVoice: Boolean = false
+        usePaiVoice: Boolean = false,
+        preAccepted: Boolean = false
     ) {
         if (isInCall()) {
             Log.w(TAG, "已在通话中")
@@ -203,23 +231,38 @@ class VoiceCallService : Service(), KoinComponent {
         }
         
         this.conversationId = conversationId
-        this.usePaiVoice = usePaiVoice
+        // ASR 选了阿里云百炼就走橘瓣本地语音服务（AsrClient 直连百炼），
+        // 不走 PaiVoice 服务器识别；其余提供商照旧走 PaiVoice。
+        this.usePaiVoice = usePaiVoice &&
+            PaiVoiceConfig.load(this).asrProvider != PaiVoiceConfig.ASR_PROVIDER_BAILIAN
         this.generation = 0
         this.callStartTime = System.currentTimeMillis()
         this.aiHungUp = false
+        // 通话记录：接通（非来电响铃）才开始录音，挂断时落盘
+        this.callRecordId = "call-" + this.callStartTime
+        this.callConversationTitle = runCatching { conversation.value.title }.getOrDefault("")
+        this.callVideo = videoMode != VideoMode.Off
+        this.callIncoming = incomingCall || preAccepted
+        // 楠楠打过来也先响铃：AI 知道来电、自己决定接不接，接了才算通话开始
+        this.callAnswered = false
+        this.isMuted = false
+        this.summaryAppended = false
+        this.disconnectEnded = false
         
         _activeConversationId.value = conversationId.toString()
         
         _uiState.update {
             it.copy(
-                status = if (incomingCall) VoiceCallStatus.Calling else VoiceCallStatus.Listening,
+                status = VoiceCallStatus.Calling,
+                isMuted = false,
+                isSpeakerOn = true,
                 videoMode = videoMode,
                 callDurationSeconds = 0,
                 dialogue = emptyList()
             )
         }
         
-        if (usePaiVoice) {
+        if (this.usePaiVoice) {
             // PaiVoice：ASR/回复/TTS/视觉都在服务端，本地只推 PCM 和帧
             initPaiVoiceClient()
         } else {
@@ -235,20 +278,11 @@ class VoiceCallService : Service(), KoinComponent {
         // 启动前台服务
         startForeground()
         
-        // 启动监控任务
-        if (incomingCall) {
-            startCallingMonitor()
-        } else {
-            if (!usePaiVoice) startConversationMonitor()
-            startCallTimer()
-
-            if (usePaiVoice) {
-                startPaiVoiceClient()
-            } else {
-                serviceScope.launch {
-                    voiceManager?.startCall()
-                }
-            }
+        // 启动监控任务：先响铃等接听（AI 主动打来等楠楠接，楠楠打来等 AI 决定）
+        when {
+            preAccepted -> acceptCall()
+            incomingCall -> startCallingMonitor()
+            else -> startAnswerDecision()
         }
         
         Log.d(TAG, "通话已启动: conversationId=$conversationId, videoMode=$videoMode")
@@ -257,14 +291,51 @@ class VoiceCallService : Service(), KoinComponent {
     /**
      * 结束通话
      */
-    fun endCall() {
+    fun endCall(endedBy: String = pendingEndedBy ?: "user") {
         if (!isInCall()) return
-        
+        pendingEndedBy = null
+        answerDecisionJob?.cancel()
+        answerDecisionJob = null
+
+        // 聊天框通话条（像微信）：接通过的显示时长，谁挂的都显示；
+        // 响铃没接通就取消的显示已取消。AI 拒绝已在 declineByAi 留过条，不重复。
+        if (!summaryAppended && ::conversationId.isInitialized) {
+            summaryAppended = true
+            val kind = if (callVideo) "视频通话" else "语音通话"
+            if (callAnswered) {
+                val seconds = ((System.currentTimeMillis() - callStartTime) / 1000).coerceAtLeast(0)
+                chatService.appendVoiceCallSummary(
+                    conversationId = conversationId,
+                    text = "$kind ${formatCallDuration(seconds)}",
+                    durationSeconds = seconds,
+                    video = callVideo,
+                    incoming = callIncoming,
+                    endedBy = if (disconnectEnded) "disconnect" else endedBy,
+                    delayMs = 500,
+                )
+            } else if (!callIncoming) {
+                chatService.appendVoiceCallSummary(
+                    conversationId = conversationId,
+                    text = "$kind 已取消",
+                    video = callVideo,
+                    incoming = false,
+                    endedBy = endedBy,
+                )
+            }
+        }
+
+        // 挂断悬浮球消失
+        CallFloatingBubbleService.dismiss(this)
+
         // 停止所有任务
         conversationMonitorJob?.cancel()
         timerJob?.cancel()
         cameraJob?.cancel()
         callingMonitorJob?.cancel()
+        realtimeContextJob?.cancel()
+        realtimeContextJob = null
+        synchronized(pendingContextNotes) { pendingContextNotes.clear() }
+        lastAssistantMessageId = null
         paiVoiceFrameJob?.cancel()
         paiVoiceFrameJob = null
 
@@ -272,8 +343,11 @@ class VoiceCallService : Service(), KoinComponent {
         voiceManager?.stopCall()
         voiceManager = null
         flushPendingCallTranscript()
+        lastTypedText = null
         paiVoiceClient?.hangup()
         paiVoiceClient = null
+        // 通话记录落盘（要在 dialogueLines 清空前；usePaiVoice 还没重置）
+        saveCallRecord()
         usePaiVoice = false
         restoreAudioMode()
         
@@ -294,6 +368,47 @@ class VoiceCallService : Service(), KoinComponent {
         Log.d(TAG, "通话已结束")
     }
     
+    /** 楠楠打来：响铃期间问 AI 接不接（带当前窗口上下文），超时默认接听。 */
+    private fun startAnswerDecision() {
+        answerDecisionJob?.cancel()
+        val decisionCallId = callRecordId
+        val decisionConversationId = conversationId
+        answerDecisionJob = serviceScope.launch {
+            val decision = withTimeoutOrNull(25_000) {
+                chatService.decideVoiceCallAnswer(decisionConversationId, callVideo)
+            }
+            if (callRecordId != decisionCallId || conversationId != decisionConversationId) return@launch
+            if (_uiState.value.status != VoiceCallStatus.Calling) return@launch
+            if (decision == null || decision.accept) {
+                acceptCall()
+            } else {
+                declineByAi(decision.message)
+            }
+        }
+    }
+
+    /** AI 选择不接：通话页显示拒绝+他留的话，聊天框留通话条，他的话也进聊天。 */
+    private fun declineByAi(message: String) {
+        val text = message.ifBlank { "现在不想接" }
+        _uiState.update {
+            it.copy(status = VoiceCallStatus.Error, errorMessage = "对方已拒绝：$text")
+        }
+        if (!summaryAppended) {
+            summaryAppended = true
+            chatService.appendVoiceCallSummary(
+                conversationId = conversationId,
+                text = (if (callVideo) "视频通话" else "语音通话") + " 对方已拒绝",
+                video = callVideo,
+                incoming = false,
+                endedBy = "assistant",
+            )
+            chatService.addProactiveMessage(
+                conversationId,
+                UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text(text)))
+            )
+        }
+    }
+
     /**
      * 接听来电
      */
@@ -301,12 +416,32 @@ class VoiceCallService : Service(), KoinComponent {
         if (_uiState.value.status != VoiceCallStatus.Calling) return
         
         callingMonitorJob?.cancel()
-        
+
+        // 接通才开始计时/录音，响铃时间不算通话时长
+        callAnswered = true
+        // 两条路径接通都先把音频路由切到通话模式（免提默认开）
+        applyCallAudioRoute()
+        callStartTime = System.currentTimeMillis()
+        startCallRecorder()
+
         _uiState.update { it.copy(status = VoiceCallStatus.Listening) }
 
         if (!usePaiVoice) startConversationMonitor()
         startCallTimer()
+        // 通话悬浮球：接通就挂上（通话页上自动藏，切去别处露出来），挂断消失
+        CallFloatingBubbleService.show(this, conversationId.toString(), callStartTime)
+        // 通话中她切 app/换页面，实时动向进通话上下文（本地路径；
+        // PaiVoice 后端生成不走这条，她下一句话时靠后端上下文）
+        if (!usePaiVoice) startRealtimeCallContext()
 
+        val micGranted = checkSelfPermission(
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!micGranted) {
+            _uiState.update {
+                it.copy(errorMessage = "没有麦克风权限，他听不见你说话；可以打字，或去系统设置给橘瓣开麦克风权限后重新拨打。")
+            }
+        }
         if (usePaiVoice) {
             startPaiVoiceClient()
         } else {
@@ -318,11 +453,57 @@ class VoiceCallService : Service(), KoinComponent {
         Log.d(TAG, "来电已接听")
     }
     
+    /** 开始录音并把麦克风分流接上（本地/PaiVoice 两条路径都录自己的声音）。 */
+    private fun startCallRecorder() {
+        val id = callRecordId ?: return
+        if (callRecorder != null) return
+        val recorder = CallRecorder(this, id)
+        callRecorder = recorder
+        voiceManager?.onMicPcm = { chunk -> recorder.writePcm(chunk) }
+        paiVoiceClient?.onMicPcm = { chunk -> recorder.writePcm(chunk) }
+    }
+
+    /** 挂断落盘：没接通（拒接/超时）或完全没内容的不存。 */
+    private fun saveCallRecord() {
+        val recorder = callRecorder
+        callRecorder = null
+        voiceManager?.onMicPcm = null
+        paiVoiceClient?.onMicPcm = null
+        val id = callRecordId
+        callRecordId = null
+        if (!callAnswered || id == null) {
+            recorder?.abort()
+            return
+        }
+        val lines = dialogueLines
+            .filter { it.text.isNotBlank() }
+            .map { CallHistoryLine(speaker = it.speaker, text = it.text, atMs = it.timestamp) }
+        val recordingFile = recorder?.finish()
+        if (lines.isEmpty() && recordingFile == null) return
+        val title = callConversationTitle.ifBlank {
+            runCatching { conversation.value.title }.getOrDefault("")
+        }
+        val record = CallRecord(
+            id = id,
+            conversationId = if (::conversationId.isInitialized) conversationId.toString() else "",
+            conversationTitle = title,
+            startedAtMs = callStartTime,
+            endedAtMs = System.currentTimeMillis(),
+            video = callVideo,
+            incoming = callIncoming,
+            backend = if (usePaiVoice) "PaiVoice" else "本地语音",
+            lines = lines,
+            recordingFile = recordingFile,
+        )
+        // 写文件放后台，不卡挂断
+        Thread { CallHistoryStore.save(this, record) }.start()
+    }
+
     /**
      * 拒绝来电
      */
     fun rejectCall() {
-        endCall()
+        endCall(endedBy = "user")
         Log.d(TAG, "来电已拒绝")
     }
     
@@ -341,13 +522,69 @@ class VoiceCallService : Service(), KoinComponent {
      * 切换扬声器
      */
     fun toggleSpeaker() {
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val next = !_uiState.value.isSpeakerOn
-        audioManager.isSpeakerphoneOn = next
         _uiState.update { it.copy(isSpeakerOn = next) }
-        Log.d(TAG, "扬声器状态: $next")
+        applyCallAudioRoute()
+        Log.d(TAG, "免提状态: $next")
+    }
+
+    /**
+     * 通话音频路由：MODE_IN_COMMUNICATION + 免提开关。
+     * 本地路径（百炼 ASR + 内置 TTS）之前没设通话模式，
+     * isSpeakerphoneOn 单独拨无效，免提开关等于摆设；两条路径统一走这里。
+     * 关免提走听筒、开免提走扬声器，接通和切换时都重新应用。
+     */
+    private fun applyCallAudioRoute() {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = _uiState.value.isSpeakerOn
+        } catch (e: Exception) {
+            Log.w(TAG, "音频路由设置失败", e)
+        }
     }
     
+    /**
+     * 通话中打字发送：不说话也能和他说，他仍走通话文本+TTS 回复。
+     * 本地路径和开口说话走同一条 processUserInput：同一窗口会话生成、
+     * 带 VoiceCall 标记（原文进 Supabase/Serein、能调工具、聊天框隐藏）。
+     * AI 正在说/想时发送 = 打断当轮（停播 + sendMessage 取消旧生成），
+     * 和开口打断一个意思。PaiVoice 路径发协议 text 消息，回复字幕/TTS 照旧，
+     * 用户行先记下、回复完整后成对写回窗口（同样带 VoiceCall 标记）。
+     * 返回是否已接受发送（未接通/已断开时 false，界面保留输入内容）。
+     */
+    fun sendTypedText(rawText: String): Boolean {
+        val text = rawText.trim()
+        if (text.isBlank() || !callAnswered) return false
+        val status = _uiState.value.status
+        if (status != VoiceCallStatus.Listening &&
+            status != VoiceCallStatus.Processing &&
+            status != VoiceCallStatus.Speaking
+        ) return false
+
+        dialogueLines.add(DialogueLine(speaker = "user", text = text))
+        updateDialogueUI()
+        dbg("TYPED INPUT", "paiVoice=" + usePaiVoice + " status=" + status + " text=" + text.take(60))
+
+        if (usePaiVoice) {
+            // 上一轮还没回复就打字发新一轮，先把上一轮成对写回
+            flushPendingCallTranscript()
+            pendingCallUserText = text
+            lastTypedText = text
+            lastTypedAtMs = System.currentTimeMillis()
+            // sendText 内部停掉当前播放并切 thinking，服务端回复走 reply_text+TTS
+            paiVoiceClient?.sendText(text)
+            _uiState.update { it.copy(status = VoiceCallStatus.Processing, errorMessage = null) }
+        } else {
+            if (status == VoiceCallStatus.Speaking || status == VoiceCallStatus.Processing) {
+                voiceManager?.interruptSpeaking()
+            }
+            serviceScope.launch { processUserInput(text) }
+        }
+        return true
+    }
+
     /**
      * 切换视频模式
      */
@@ -401,21 +638,36 @@ class VoiceCallService : Service(), KoinComponent {
                             state.isListening -> VoiceCallStatus.Listening
                             else -> it.status
                         },
-                        amplitudes = it.amplitudes + state.amplitude,
+                        amplitudes = (it.amplitudes + state.amplitude).takeLast(60),
                         isMuted = state.isMuted,
                         emotion = state.emotion
                     )
                 }
-            }
+            },
+            // 必须传：不传默认 null，分句回调 enqueueText 全是空操作，回复只出字不播
+            customTtsState = customTtsState
         )
+        // 录音器可能在 init 之前就建好了（去电路径），这里补接分流
+        callRecorder?.let { recorder -> voiceManager?.onMicPcm = { recorder.writePcm(it) } }
+        dbg("TTS_INIT", "voiceManager ttsAttached=" + (customTtsState != null))
         
-        // 配置API Keys
+        // 配置API Keys：设置页选了百炼就用设置页自由填的地址/模型/钥匙，
+        // 没选则回退旧的 voice_config。
         val prefs = getSharedPreferences("voice_config", MODE_PRIVATE)
-        voiceManager?.configure(
-            qwenKey = prefs.getString("qwen_key", "") ?: "",
-            elevenKey = prefs.getString("eleven_key", "") ?: "",
-            voiceId = prefs.getString("eleven_voice", "") ?: ""
-        )
+        val paiConfig = PaiVoiceConfig.load(this)
+        if (paiConfig.asrProvider == PaiVoiceConfig.ASR_PROVIDER_BAILIAN) {
+            voiceManager?.configure(
+                qwenKey = paiConfig.asrApiKey,
+                asrModel = paiConfig.asrModel,
+                asrWsUrl = paiConfig.asrUrl
+            )
+        } else {
+            voiceManager?.configure(
+                qwenKey = prefs.getString("qwen_key", "") ?: "",
+                elevenKey = prefs.getString("eleven_key", "") ?: "",
+                voiceId = prefs.getString("eleven_voice", "") ?: ""
+            )
+        }
     }
     
     private fun initVisionChain() {
@@ -454,6 +706,13 @@ class VoiceCallService : Service(), KoinComponent {
 
                 override fun onTranscript(text: String) {
                     if (text.isBlank()) return
+                    // 打字发送的回显：发送时已记行+挂 pending，这里跳过防重复
+                    if (text == lastTypedText &&
+                        System.currentTimeMillis() - lastTypedAtMs < 15_000
+                    ) {
+                        lastTypedText = null
+                        return
+                    }
                     // 上一轮还没回复就来了新一轮，先把上一轮用户话写回窗口
                     flushPendingCallTranscript()
                     pendingCallUserText = text
@@ -495,6 +754,7 @@ class VoiceCallService : Service(), KoinComponent {
                 }
 
                 override fun onClosed(reason: String) {
+                    disconnectEnded = true
                     flushPendingCallTranscript()
                     // 断线不自动关界面：留在通话页显示原因，用户点挂断退出
                     _uiState.update {
@@ -524,6 +784,8 @@ class VoiceCallService : Service(), KoinComponent {
                 }
             },
         )
+        // 录音器可能在 init 之前就建好了（去电路径），这里补接分流
+        callRecorder?.let { recorder -> paiVoiceClient?.onMicPcm = { recorder.writePcm(it) } }
     }
 
     /** 把待写回的一轮字幕追加进当前窗口（不触发新生成）。 */
@@ -534,14 +796,20 @@ class VoiceCallService : Service(), KoinComponent {
         pendingCallReplyText = null
         if (userText == null && replyText == null) return
         if (!::conversationId.isInitialized) return
+        val voiceAnnotation = listOf(UIMessageAnnotation.VoiceCall(callRecordId ?: ""))
         val messages = mutableListOf<UIMessage>()
         userText?.let {
-            messages += UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(it)))
+            messages += UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(UIMessagePart.Text(it)),
+                annotations = voiceAnnotation,
+            )
         }
         replyText?.let {
             messages += UIMessage(
                 role = MessageRole.ASSISTANT,
                 parts = listOf(UIMessagePart.Text(it)),
+                annotations = voiceAnnotation,
                 modelId = pendingCallModelId,
             )
         }
@@ -611,11 +879,7 @@ class VoiceCallService : Service(), KoinComponent {
     }
 
     private fun startPaiVoiceClient() {
-        // 通话音频模式 + 默认扬声器，和界面上 isSpeakerOn 的初始状态对齐
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        @Suppress("DEPRECATION")
-        audioManager.isSpeakerphoneOn = _uiState.value.isSpeakerOn
+        applyCallAudioRoute()
         paiVoiceClient?.setMuted(isMuted)
         paiVoiceClient?.start(initialVideo = _uiState.value.isVideoOn)
         if (_uiState.value.isVideoOn) startPaiVoiceFrameLoop()
@@ -641,6 +905,8 @@ class VoiceCallService : Service(), KoinComponent {
     private fun restoreAudioMode() {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = false
             audioManager.mode = AudioManager.MODE_NORMAL
         } catch (_: Exception) {
         }
@@ -682,9 +948,12 @@ class VoiceCallService : Service(), KoinComponent {
         dbg("RESET", "gen=" + generation + " ttsSentLength=0 lastAssistantText cleared")
         
         // 发送给ChatService
+        // 同一窗口会话生成：MCP/本地/插件工具、Supabase/Serein 原文记录都和打字聊天一样，
+        // 只带通话标记让聊天框隐藏原文（通话界面字幕照常显示）
         chatService.sendMessage(
             conversationId = conversationId,
-            content = listOf(UIMessagePart.Text(text))
+            content = listOf(UIMessagePart.Text(text)),
+            annotations = listOf(UIMessageAnnotation.VoiceCall(callRecordId ?: "")),
         )
         
         // 设置思考状态
@@ -704,10 +973,21 @@ class VoiceCallService : Service(), KoinComponent {
                 if (messages.isEmpty()) return@collect
                 
                 val lastMessage = messages.last()
-                
-                // 只处理助手消息
                 if (lastMessage.role != MessageRole.ASSISTANT) return@collect
-                
+                // 只念本通电话的回复，接通前历史消息不念
+                val isThisCall = lastMessage.annotations.any {
+                    it is UIMessageAnnotation.VoiceCall && it.callId == callRecordId
+                }
+                if (!isThisCall) return@collect
+
+                // 新的一条回复（比如实时动向触发的主动开口）：重置朗读进度，
+                // 不然 ttsSentLength 还停在上一条的长度上，新回复会被当成已念完
+                if (lastMessage.id != lastAssistantMessageId) {
+                    lastAssistantMessageId = lastMessage.id
+                    ttsSentLength = 0
+                    lastAssistantText = ""
+                }
+
                 // 提取文本内容
                 val text = lastMessage.parts.filterIsInstance<UIMessagePart.Text>()
                     .joinToString("") { it.text }
@@ -738,8 +1018,10 @@ class VoiceCallService : Service(), KoinComponent {
         
         // 更新对话记录：更新最后一条assistant行而不是每次加新行
         val lastAssistant = dialogueLines.lastOrNull { it.speaker == "assistant" }
-        if (lastAssistant != null && System.currentTimeMillis() - lastAssistant.timestamp < 10000) {
-            // 10秒内的同一轮回复，更新文字
+        if (lastAssistant != null && fullText.startsWith(lastAssistant.text) &&
+            System.currentTimeMillis() - lastAssistant.timestamp < 10000
+        ) {
+            // 同一轮回复的流式续写，更新文字（打断后的新回复另起一行，不覆盖上一行）
             val idx = dialogueLines.lastIndexOf(lastAssistant)
             dialogueLines[idx] = lastAssistant.copy(text = fullText)
         } else {
@@ -851,7 +1133,7 @@ class VoiceCallService : Service(), KoinComponent {
             
             if (_uiState.value.status == VoiceCallStatus.Calling) {
                 Log.d(TAG, "来电超时，自动挂断")
-                endCall()
+                endCall(endedBy = "timeout")
             }
         }
     }
@@ -864,7 +1146,70 @@ class VoiceCallService : Service(), KoinComponent {
             while (isActive) {
                 val duration = (System.currentTimeMillis() - callStartTime) / 1000
                 _uiState.update { it.copy(callDurationSeconds = duration.toInt()) }
-                delay(1000)
+                delay(250)
+            }
+        }
+    }
+
+    /**
+     * 通话中实时动向进通话上下文：订阅实时注入的直播流，她切 app/换页面/
+     * 回桌面/回橘瓣当下就攒进待注入。攒批 1.5 秒合并快速切换，Eli 空闲
+     * （Listening 且没排队输入）且距上次触发 ≥15 秒时，触发一轮通话内生成，
+     * 他可自然开口、也可回「·」不说话；忙时先攒着，空闲了再带，
+     * 她先开口的话那轮注入块本身也带落盘的动向，不重复念。
+     */
+    private fun startRealtimeCallContext() {
+        realtimeContextJob?.cancel()
+        synchronized(pendingContextNotes) { pendingContextNotes.clear() }
+        lastContextTriggerAtMs = 0L
+        realtimeContextJob = serviceScope.launch {
+            launch {
+                me.rerere.rikkahub.realtime.RealtimeInjection.liveRecords.collect { record ->
+                    if (record.category !=
+                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH
+                    ) return@collect
+                    val note = when {
+                        record.text == "回到了橘瓣" -> "她刚切回了橘瓣。"
+                        record.title.isNotBlank() && record.text.startsWith("在") ->
+                            "她刚${record.text}。"
+                        record.title.isNotBlank() ->
+                            "她刚${record.text}，在「${record.title}」窗口。"
+                        else -> "她刚${record.text}。"
+                    }
+                    synchronized(pendingContextNotes) {
+                        if (pendingContextNotes.lastOrNull() != note) {
+                            pendingContextNotes.add(note)
+                            // 只留最近几条动向，旧的没必要再带
+                            while (pendingContextNotes.size > 4) pendingContextNotes.removeAt(0)
+                        }
+                    }
+                    dbg("CALL CTX", note)
+                }
+            }
+            while (isActive) {
+                delay(1500)
+                if (!callAnswered || !isInCall()) continue
+                val notes = synchronized(pendingContextNotes) { pendingContextNotes.toList() }
+                if (notes.isEmpty()) continue
+                // 出去又马上回来（攒批窗口内）：当没发生，不打扰
+                if (notes.size >= 2 && notes.last() == "她刚切回了橘瓣。") {
+                    synchronized(pendingContextNotes) { pendingContextNotes.clear() }
+                    continue
+                }
+                if (_uiState.value.status != VoiceCallStatus.Listening) continue
+                if (pendingQueue.isNotEmpty()) continue
+                val now = System.currentTimeMillis()
+                if (now - lastContextTriggerAtMs < 15_000) continue
+                synchronized(pendingContextNotes) { pendingContextNotes.clear() }
+                lastContextTriggerAtMs = now
+                generation++
+                ttsSentLength = 0
+                lastAssistantText = ""
+                chatService.triggerVoiceCallContextReply(
+                    conversationId = conversationId,
+                    contextNote = notes.joinToString(""),
+                    callId = callRecordId ?: "",
+                )
             }
         }
     }
@@ -900,9 +1245,32 @@ class VoiceCallService : Service(), KoinComponent {
         )
     }
     
+    private fun formatCallDuration(totalSeconds: Long): String {
+        val h = totalSeconds / 3600
+        val m = (totalSeconds % 3600) / 60
+        val s = totalSeconds % 60
+        return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+    }
+
     companion object {
+        /** AI 用 end_voice_call 工具挂断时先记下，endCall 据此写通话条。 */
+        @Volatile var pendingEndedBy: String? = null
+
+        fun requestAiHangUp(context: Context) {
+            pendingEndedBy = "assistant"
+            stopService(context)
+        }
+
         private val _activeConversationId = MutableStateFlow<String?>(null)
         val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
+
+        /** 通话界面当前是否在前台可见（VoiceCallPage 生命周期上报），悬浮球据此藏/露。 */
+        private val _callPageVisible = MutableStateFlow(false)
+        val callPageVisible: StateFlow<Boolean> = _callPageVisible.asStateFlow()
+
+        fun setCallPageVisible(visible: Boolean) {
+            _callPageVisible.value = visible
+        }
         
         fun isInCall(): Boolean = _activeConversationId.value != null
         

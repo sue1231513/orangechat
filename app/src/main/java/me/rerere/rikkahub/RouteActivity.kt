@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -154,8 +155,8 @@ import me.rerere.rikkahub.ui.pages.setting.SettingPage
 import me.rerere.rikkahub.ui.pages.setting.SettingProviderDetailPage
 import me.rerere.rikkahub.ui.pages.setting.SettingProviderPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSearchDetailPage
-import me.rerere.rikkahub.ui.pages.setting.SettingSearchPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPaiVoicePage
+import me.rerere.rikkahub.ui.pages.setting.SettingSearchPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSpeechPage
 import me.rerere.rikkahub.ui.pages.setting.SettingWebPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSystemToolsPage
@@ -170,8 +171,9 @@ import me.rerere.rikkahub.ui.components.ui.EmojiPickerPage
 import me.rerere.rikkahub.ui.pages.share.handler.ShareHandlerPage
 import me.rerere.rikkahub.ui.pages.stats.StatsPage
 import me.rerere.rikkahub.ui.pages.translator.TranslatorPage
- import me.rerere.rikkahub.ui.pages.voice.IncomingCallPage
- import me.rerere.rikkahub.ui.pages.voice.VoiceCallPage
+import me.rerere.rikkahub.ui.pages.voice.CallHistoryPage
+import me.rerere.rikkahub.ui.pages.voice.IncomingCallPage
+import me.rerere.rikkahub.ui.pages.voice.VoiceCallPage
 import me.rerere.rikkahub.ui.pages.voice.VoiceCallOverlayBar
 import me.rerere.rikkahub.service.VoiceCallService
 import me.rerere.rikkahub.ui.pages.webview.WebViewPage
@@ -388,9 +390,9 @@ class RouteActivity : ComponentActivity() {
                         // 单通话守卫: 已有通话进行中就不重复弹
                         if (VoiceCallService.activeConversationId.value != null) return@collect
                         // 防止重复叠加来电页
-                        val alreadyIncoming = backStack.lastOrNull() is Screen.IncomingCall
+                        val alreadyIncoming = backStack.any { it is Screen.IncomingCall }
                         if (!alreadyIncoming) {
-                            backStack.add(Screen.IncomingCall(convId))
+                            backStack.add(Screen.IncomingCall(convId, event.reason, event.video))
                         }
                     }
                 }
@@ -435,18 +437,6 @@ class RouteActivity : ComponentActivity() {
                             }
                         }
                 ) {
-                    // 悬浮通话条：通话中且不在通话页面时显示
-                    VoiceCallOverlayBar(
-                        isOnCallPage = backStack.lastOrNull() is Screen.VoiceCall,
-                        onClick = {
-                            VoiceCallService.activeConversationId.value?.let { convId ->
-                                val alreadyOnCall = backStack.lastOrNull() is Screen.VoiceCall
-                                if (!alreadyOnCall) {
-                                    backStack.add(Screen.VoiceCall(convId))
-                                }
-                            }
-                        }
-                    )
                     NavDisplay(
                         backStack = backStack,
                         entryDecorators = listOf(
@@ -807,12 +797,39 @@ entry<Screen.Extensions> {
                                 )
                             }
 
+                            entry<Screen.CallHistory> { key ->
+                                CallHistoryPage(
+                                    conversationId = key.conversationId,
+                                    conversationTitle = key.conversationTitle,
+                                )
+                            }
+
                             entry<Screen.VoiceCall> { key ->
+                                // 通话界面显示她上传的助手头像与名字
+                                val conversationRepo = koinInject<ConversationRepository>()
+                                var assistantName by remember(key.conversationId) {
+                                    mutableStateOf("")
+                                }
+                                var assistantAvatar by remember(key.conversationId) {
+                                    mutableStateOf<me.rerere.rikkahub.data.model.Avatar?>(null)
+                                }
+                                LaunchedEffect(key.conversationId) {
+                                    val assistant = runCatching {
+                                        conversationRepo.getConversationById(Uuid.parse(key.conversationId))
+                                            ?.assistantId
+                                            ?.let { settings.getAssistantById(it) }
+                                    }.getOrNull()
+                                    assistantName = assistant?.name.orEmpty()
+                                    assistantAvatar = assistant?.avatar
+                                }
                                 VoiceCallPage(
                                     conversationId = Uuid.parse(key.conversationId),
                                     startWithVideo = key.video,
                                     usePaiVoice = key.usePaiVoice,
-                                    onBack = { backStack.removeLastOrNull() }
+                                    preAccepted = key.preAccepted,
+                                    assistantName = assistantName,
+                                    assistantAvatar = assistantAvatar,
+                                    onBack = { backStack.removeLastEntry(key) }
                                 )
                             }
 
@@ -821,40 +838,85 @@ entry<Screen.Extensions> {
                                 // 通过 conversationId 查会话 -> assistantId -> 助手名
                                 val conversationRepo = koinInject<ConversationRepository>()
                                 val chatService = koinInject<ChatService>()
-                                var assistantName by remember {
+                                var assistantName by remember(key.conversationId) {
                                     mutableStateOf("")
                                 }
+                                var assistantAvatar by remember(key.conversationId) {
+                                    mutableStateOf<me.rerere.rikkahub.data.model.Avatar?>(null)
+                                }
                                 LaunchedEffect(key.conversationId) {
-                                    assistantName = runCatching {
+                                    val assistant = runCatching {
                                         conversationRepo.getConversationById(Uuid.parse(key.conversationId))
                                             ?.assistantId
-                                            ?.let { settings.getAssistantById(it)?.name }
-                                    }.getOrNull().orEmpty()
+                                            ?.let { settings.getAssistantById(it) }
+                                    }.getOrNull()
+                                    assistantName = assistant?.name.orEmpty()
+                                    assistantAvatar = assistant?.avatar
                                 }
                                 IncomingCallPage(
                                     conversationId = key.conversationId,
                                     assistantName = assistantName,
+                                    assistantAvatar = assistantAvatar,
+                                    reason = key.reason,
+                                    video = key.video,
                                     onStartCall = {
                                         val convId = key.conversationId
                                         // 先停掉聊天侧的 TTS, 避免音频焦点抢占导致 ASR 识别质量下降
                                         // (AI 刚说完话触发主动来电时, 聊天页的 TTS 可能还在播放)
                                         runCatching { tts.stop() }
-                                        if (VoiceCallService.activeConversationId.value == null) {
-                                            val intent = Intent(this@RouteActivity, VoiceCallService::class.java).apply {
-                                                putExtra("conversationId", convId)
-                                            }
-                                            this@RouteActivity.startService(intent)
-                                        }
-                                        // 替换来电页为通话页
-                                        backStack.removeLastOrNull()
-                                        backStack.add(Screen.VoiceCall(convId))
+                                        // 替换来电页为通话页；他主动打的、她已接听，不再响铃问接不接。
+                                        // 走本地语音路径，通话期间能调 MCP/本地工具（和聊天一样）
+                                        backStack.removeLastEntry(key)
+                                        backStack.add(
+                                            Screen.VoiceCall(
+                                                convId,
+                                                video = key.video,
+                                                preAccepted = true,
+                                            )
+                                        )
                                     },
                                     onDecline = {
-                                        backStack.removeLastOrNull()
-                                        try {
+                                        backStack.removeLastEntry(key)
+                                        // 聊天框留通话条（已拒绝），他再自然回一句话；
+                                        // 两步分开兜底，留条失败也不能吞掉他的回复触发
+                                        runCatching {
+                                            chatService.appendVoiceCallSummary(
+                                                conversationId = Uuid.parse(key.conversationId),
+                                                text = (if (key.video) "视频通话" else "语音通话") + " 已拒绝",
+                                                video = key.video,
+                                                incoming = true,
+                                                endedBy = "user",
+                                            )
+                                        }.onFailure {
+                                            Log.e(TAG, "onDecline 留通话条失败, conversationId=${key.conversationId}", it)
+                                        }
+                                        runCatching {
                                             chatService.notifyVoiceCallDeclined(Uuid.parse(key.conversationId))
-                                        } catch (e: Exception) {
-                                            Log.e(TAG, "onDecline 触发 notifyVoiceCallDeclined 失败, conversationId=${key.conversationId}", e)
+                                        }.onFailure {
+                                            Log.e(TAG, "onDecline 触发回复失败, conversationId=${key.conversationId}", it)
+                                        }
+                                    },
+                                    onTimeout = {
+                                        // 犹豫超时，他取消：聊天框留「对方已取消」条，再触发他的回复
+                                        backStack.removeLastEntry(key)
+                                        runCatching {
+                                            chatService.appendVoiceCallSummary(
+                                                conversationId = Uuid.parse(key.conversationId),
+                                                text = (if (key.video) "视频通话" else "语音通话") + " 对方已取消",
+                                                video = key.video,
+                                                incoming = true,
+                                                endedBy = "assistant",
+                                            )
+                                        }.onFailure {
+                                            Log.e(TAG, "onTimeout 留通话条失败, conversationId=${key.conversationId}", it)
+                                        }
+                                        runCatching {
+                                            chatService.notifyVoiceCallDeclined(
+                                                Uuid.parse(key.conversationId),
+                                                cancelled = true,
+                                            )
+                                        }.onFailure {
+                                            Log.e(TAG, "onTimeout 触发回复失败, conversationId=${key.conversationId}", it)
                                         }
                                     }
                                 )
@@ -883,6 +945,21 @@ entry<Screen.Extensions> {
                             }
 
                         }
+                    )
+                    // 悬浮通话条：必须画在 NavDisplay 之后，否则被页面盖住看不见也点不到
+                    VoiceCallOverlayBar(
+                        isOnCallPage = backStack.lastOrNull() is Screen.VoiceCall,
+                        onClick = {
+                            VoiceCallService.activeConversationId.value?.let { convId ->
+                                val alreadyOnCall = backStack.lastOrNull() is Screen.VoiceCall
+                                if (!alreadyOnCall) {
+                                    backStack.add(Screen.VoiceCall(convId))
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
                     )
                     AnimatedVisibility(
                         visible = migrationState is MigrationState.Migrating,
@@ -1149,6 +1226,8 @@ sealed interface Screen : NavKey {
         val conversationId: String,
         val video: Boolean = false,
         val usePaiVoice: Boolean = false,
+        // AI 主动打来、楠楠已接听：不再响铃问 AI 接不接
+        val preAccepted: Boolean = false,
     ) : Screen
 
     /**
@@ -1156,7 +1235,18 @@ sealed interface Screen : NavKey {
      * conversationId 用于接听后跳转到对应会话的通话页.
      */
     @Serializable
-    data class IncomingCall(val conversationId: String) : Screen
+    data class IncomingCall(
+        val conversationId: String,
+        val reason: String = "",
+        val video: Boolean = false,
+    ) : Screen
+
+    /** 通话记录：从左滑抽屉长按某个窗口标题进入，只看该窗口的记录。 */
+    @Serializable
+    data class CallHistory(
+        val conversationId: String = "",
+        val conversationTitle: String = "",
+    ) : Screen
 
     @Serializable
     data object MiniAppManager : Screen
@@ -1169,4 +1259,10 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data class Legal(val titleRes: Int, val contentRes: Int) : Screen
+}
+
+/** 移除栈中最后一个与 [key] 相等的条目（页面动作只退自己那一页，不误退栈顶别的页）。 */
+private fun MutableList<NavKey>.removeLastEntry(key: NavKey) {
+    val index = indexOfLast { it == key }
+    if (index >= 0) removeAt(index)
 }

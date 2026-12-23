@@ -103,7 +103,11 @@ class PaiVoiceClient(
         fun onLevel(rms: Float) {}
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** 通话录音分流：麦克风 PCM16 16k 单声道每块回调一次（采集线程，勿阻塞）。 */
+    @Volatile var onMicPcm: ((ShortArray) -> Unit)? = null
+
+    // hangup 会 cancel 掉 scope，同一实例再次 start 时要重建，否则采集/播放协程全是死的
+    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val vad = VadDetector()
 
     @Volatile private var webSocket: WebSocket? = null
@@ -118,14 +122,20 @@ class PaiVoiceClient(
     private var audioRecord: AudioRecord? = null
     private var captureJob: Job? = null
 
-    // 预滚缓冲：没开口时留最近几块，开口瞬间补发，避免吞掉第一个字
+    // 预滚缓冲：没开口时留最近几块，开口瞬间补发，避免吞掉第一个字。
+    // 采集线程写、静音/挂断在别的线程清，ArrayDeque 非线程安全，访问都要 synchronized(preRoll)
     private val preRoll = ArrayDeque<ByteArray>()
+
+    // 说话中攒帧发送的缓冲（约 60ms 一帧）；speech_end 前必须先把尾巴发出去，
+    // 否则服务端先收到 speech_end、最后几十毫秒音频被丢掉，尾字会被截断
+    private val pendingSend = ByteArrayOutputStream()
 
     // 下行音频：按 generation 攒块，整句到齐再解码入播放队列
     private val pendingAudio = mutableMapOf<Long, MutableList<ByteArray>>()
     private val playQueue = ConcurrentLinkedQueue<PlayItem>()
     private val playbackEpoch = AtomicInteger(0)
     private var playJob: Job? = null
+    private val playLock = Any()
     private var audioTrack: AudioTrack? = null
     private var trackSampleRate = 0
     private var trackChannels = 0
@@ -140,7 +150,19 @@ class PaiVoiceClient(
      * 麦克风权限需调用方先拿到，这里拿不到录音会通过 onError 报出来。
      */
     fun start(initialVideo: Boolean = false) {
+        if (webSocket != null) return // 已在通话中，重复 start 会漏掉旧 socket/采集
         closedByUser = false
+        if (scope.coroutineContext[Job]?.isActive != true) {
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        }
+        // 复用同一实例开新通话时清掉上一通的状态，免得 generation 对不上把音频全丢
+        generationId = -1
+        callSessionId = null
+        speaking = false
+        synchronized(pendingAudio) { pendingAudio.clear() }
+        synchronized(preRoll) { preRoll.clear() }
+        synchronized(pendingSend) { pendingSend.reset() }
+        stopPlayback()
         val url = config.url.trim()
         if (!url.startsWith("ws://") && !url.startsWith("wss://")) {
             listener.onError("PaiVoice 地址不对：要以 ws:// 或 wss:// 开头")
@@ -152,47 +174,59 @@ class PaiVoiceClient(
             listener.onError("PaiVoice 地址不对：${e.message}")
             return
         }
-        webSocket = buildHttpClient().newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
-                Log.i(TAG, "已连上 PaiVoice")
-                // 协议：先 start（token 只在这里带，服务端 PAIVOICE_TOKEN 校验的就是它）
-                sendJson(JSONObject().apply {
-                    put("type", "start")
-                    put("video", initialVideo)
-                    put("sample_rate", SAMPLE_RATE)
-                    if (config.token.isNotBlank()) put("token", config.token)
-                    put("providers", providersJson())
-                    callContext?.let { put("context", it) }
-                })
-                if (initialVideo) {
-                    // 服务端不看 start.video，必须单独发 video 开关（见类注释第 2 条）
-                    sendJson(JSONObject().put("type", "video").put("on", true))
+        webSocket = try {
+            buildHttpClient().newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(ws: WebSocket, response: Response) {
+                    Log.i(TAG, "已连上 PaiVoice")
+                    // 协议：先 start（token 只在这里带，服务端 PAIVOICE_TOKEN 校验的就是它）
+                    sendJson(JSONObject().apply {
+                        put("type", "start")
+                        put("video", initialVideo)
+                        put("sample_rate", SAMPLE_RATE)
+                        if (config.token.isNotBlank()) put("token", config.token)
+                        put("providers", providersJson())
+                        callContext?.let { put("context", it) }
+                    })
+                    if (initialVideo) {
+                        // 服务端不看 start.video，必须单独发 video 开关（见类注释第 2 条）
+                        sendJson(JSONObject().put("type", "video").put("on", true))
+                    }
+                    setMode("listening")
+                    startCapture()
                 }
-                setMode("listening")
-                startCapture()
-            }
 
-            override fun onMessage(ws: WebSocket, text: String) = onServerMessage(text)
+                override fun onMessage(ws: WebSocket, text: String) = onServerMessage(text)
 
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                Log.w(TAG, "连接失败: ${t.message}")
-                releaseCapture()
-                stopPlayback()
-                if (!closedByUser) {
-                    setMode("idle")
-                    listener.onClosed(t.message ?: "连不上通话服务")
+                override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                    // 旧连接的迟到回调不能动新通话的采集/播放
+                    if (ws !== webSocket) return
+                    webSocket = null
+                    Log.w(TAG, "连接失败: ${t.message}")
+                    releaseCapture()
+                    stopPlayback()
+                    releaseTrack()
+                    if (!closedByUser) {
+                        setMode("idle")
+                        listener.onClosed(t.message ?: "连不上通话服务")
+                    }
                 }
-            }
 
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                releaseCapture()
-                stopPlayback()
-                if (!closedByUser) {
-                    setMode("idle")
-                    listener.onClosed(reason.ifBlank { "连接已断开（$code）" })
+                override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                    if (ws !== webSocket) return
+                    webSocket = null
+                    releaseCapture()
+                    stopPlayback()
+                    releaseTrack()
+                    if (!closedByUser) {
+                        setMode("idle")
+                        listener.onClosed(reason.ifBlank { "连接已断开（$code）" })
+                    }
                 }
-            }
-        })
+            })
+        } catch (e: Exception) {
+            webSocket = null
+            listener.onError("PaiVoice 连接失败：${e.message}")
+        }
     }
 
     /** 挂断：先发 hangup 让服务端清掉最新帧等状态，再关连接、放麦克风。 */
@@ -206,6 +240,7 @@ class PaiVoiceClient(
         webSocket = null
         releaseCapture()
         stopPlayback()
+        releaseTrack()
         setMode("idle")
         scope.cancel()
     }
@@ -215,11 +250,12 @@ class PaiVoiceClient(
     fun setMuted(yes: Boolean) {
         muted = yes
         if (yes) {
-            preRoll.clear()
+            synchronized(preRoll) { preRoll.clear() }
             if (speaking) {
-                // 说到一半静音：把这一句收尾发出去，别让服务端一直等
+                // 说到一半静音：先把攒着的尾音发出去，再收尾，别让服务端一直等
                 speaking = false
                 vad.reset()
+                flushPendingSend()
                 sendJson(JSONObject().put("type", "speech_end"))
                 setMode("thinking")
             }
@@ -290,12 +326,21 @@ class PaiVoiceClient(
             return
         }
         audioRecord = record
-        record.startRecording()
+        try {
+            record.startRecording()
+        } catch (e: Exception) {
+            listener.onError("麦克风启动失败：${e.message}")
+            releaseCapture()
+            return
+        }
+        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            listener.onError("麦克风启动失败，检查录音权限")
+            releaseCapture()
+            return
+        }
 
         captureJob = scope.launch {
             val shorts = ShortArray(CHUNK_SAMPLES)
-            // 攒到约 60ms 再发一帧，和浏览器端 ~64ms 一块的节奏一致
-            val pending = ByteArrayOutputStream()
             while (isActive) {
                 val read = try {
                     record.read(shorts, 0, CHUNK_SAMPLES)
@@ -303,28 +348,41 @@ class PaiVoiceClient(
                     Log.w(TAG, "录音读取失败: ${e.message}")
                     break
                 }
-                if (read <= 0) {
+                if (read < 0) {
+                    // 负数是错误码（设备被抢/已释放），继续循环只会空转且界面毫无提示
+                    Log.w(TAG, "录音读取错误码: $read")
+                    if (!closedByUser) listener.onError("麦克风读取失败（$read）")
+                    break
+                }
+                if (read == 0) {
                     delay(10)
                     continue
                 }
                 if (muted) continue
                 val chunk = if (read == CHUNK_SAMPLES) shorts else shorts.copyOf(read)
+                // 通话录音分流（拷贝一份，shorts 会被下一轮复用）
+                onMicPcm?.invoke(chunk.copyOf())
                 // VAD 永远在听（对方说话时也要听，才能温和打断）；回调里会发 speech_start/end
                 vad.isAiPlaying = playing
                 vad.aiMode = mode
                 vad.onAudioChunk(chunk)
                 val bytes = shortsToPcmBytes(chunk)
                 if (speaking) {
-                    pending.write(bytes)
-                    if (pending.size() >= SEND_BYTES) {
-                        webSocket?.send(pending.toByteArray().toByteString())
-                        pending.reset()
+                    // 攒到约 60ms 再发一帧，和浏览器端 ~64ms 一块的节奏一致
+                    synchronized(pendingSend) {
+                        pendingSend.write(bytes)
+                        if (pendingSend.size() >= SEND_BYTES) {
+                            webSocket?.send(pendingSend.toByteArray().toByteString())
+                            pendingSend.reset()
+                        }
                     }
                 } else {
                     // 没开口：只进预滚缓冲，不推流（服务端这时也会把音频丢掉）
-                    preRoll.addLast(bytes)
-                    while (preRoll.size > PRE_ROLL_CHUNKS) preRoll.removeFirst()
-                    pending.reset()
+                    synchronized(preRoll) {
+                        preRoll.addLast(bytes)
+                        while (preRoll.size > PRE_ROLL_CHUNKS) preRoll.removeFirst()
+                    }
+                    synchronized(pendingSend) { pendingSend.reset() }
                 }
             }
         }
@@ -339,15 +397,27 @@ class PaiVoiceClient(
         }
         sendJson(JSONObject().put("type", "speech_start").put("barge", barge))
         // 补发预滚，把开口前的半秒也送过去，免得吞字
-        while (preRoll.isNotEmpty()) {
-            webSocket?.send(preRoll.removeFirst().toByteString())
+        synchronized(preRoll) {
+            while (preRoll.isNotEmpty()) {
+                webSocket?.send(preRoll.removeFirst().toByteString())
+            }
         }
     }
 
     private fun handleSpeechEnd() {
         speaking = false
+        flushPendingSend() // 尾音先于 speech_end 发出，否则尾字被截断
         sendJson(JSONObject().put("type", "speech_end"))
         setMode("thinking")
+    }
+
+    private fun flushPendingSend() {
+        synchronized(pendingSend) {
+            if (pendingSend.size() > 0) {
+                webSocket?.send(pendingSend.toByteArray().toByteString())
+                pendingSend.reset()
+            }
+        }
     }
 
     private fun releaseCapture() {
@@ -360,7 +430,8 @@ class PaiVoiceClient(
         }
         audioRecord = null
         speaking = false
-        preRoll.clear()
+        synchronized(preRoll) { preRoll.clear() }
+        synchronized(pendingSend) { pendingSend.reset() }
     }
 
     // ------------------------------------------------------------------ 收消息
@@ -448,25 +519,39 @@ class PaiVoiceClient(
     }
 
     private fun ensurePlayLoop() {
-        if (playJob?.isActive == true) return
-        playJob = scope.launch {
-            while (isActive) {
-                val item = playQueue.poll()
-                if (item == null) {
-                    delay(30)
-                    if (playQueue.isEmpty()) break
-                    continue
+        // 启动和退出判定用同一把锁：否则队列刚空、循环正要退出时新音频入队，
+        // ensure 看到 playJob 还 active 就不启动，音频会一直卡在队列里没人播
+        synchronized(playLock) {
+            if (playJob?.isActive == true) return
+            playJob = scope.launch {
+                while (isActive) {
+                    val item = playQueue.poll()
+                    if (item == null) {
+                        delay(30)
+                        val drained = synchronized(playLock) {
+                            if (playQueue.isEmpty()) {
+                                playJob = null
+                                // playing 清理也在锁内做：否则新音频刚入队并开始播，
+                                // 旧循环退出时又把 playing 写回 false、模式切回 listening
+                                if (playing) {
+                                    playing = false
+                                    listener.onPlayingChanged(false)
+                                    if (mode == "speaking") setMode("listening")
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (drained) break
+                        continue
+                    }
+                    if (item.epoch != playbackEpoch.get()) continue
+                    if (!item.isAck && item.generationId != generationId) continue
+                    val pcm = decodeToPcm(item.data) ?: continue
+                    if (item.epoch != playbackEpoch.get()) continue
+                    playPcm(pcm, item)
                 }
-                if (item.epoch != playbackEpoch.get()) continue
-                if (!item.isAck && item.generationId != generationId) continue
-                val pcm = decodeToPcm(item.data) ?: continue
-                if (item.epoch != playbackEpoch.get()) continue
-                playPcm(pcm, item)
-            }
-            if (playing) {
-                playing = false
-                listener.onPlayingChanged(false)
-                if (mode == "speaking") setMode("listening")
             }
         }
     }
@@ -474,6 +559,12 @@ class PaiVoiceClient(
     private fun playPcm(pcm: DecodedPcm, item: PlayItem) {
         val track = ensureTrack(pcm.sampleRate, pcm.channels) ?: return
         if (!playing) {
+            // 新一段播放前清掉打断时可能残留在 track 缓冲里的旧音频
+            try {
+                track.pause()
+                track.flush()
+            } catch (_: Exception) {
+            }
             playing = true
             listener.onPlayingChanged(true)
         }
@@ -485,8 +576,14 @@ class PaiVoiceClient(
             if (item.epoch != playbackEpoch.get()) return
             if (!item.isAck && item.generationId != generationId) return
             val len = minOf(4096, pcm.data.size - offset)
-            val written = track.write(pcm.data, offset, len)
+            // 非阻塞写：阻塞写在 track 被 pause（打断）且缓冲满时会一直卡住，
+            // 播放协程再也退不出来、后面的音频也播不了
+            val written = track.write(pcm.data, offset, len, AudioTrack.WRITE_NON_BLOCKING)
             if (written < 0) return
+            if (written == 0) {
+                Thread.sleep(10)
+                continue
+            }
             offset += written
         }
     }
@@ -506,7 +603,20 @@ class PaiVoiceClient(
         }
     }
 
+    private fun releaseTrack() {
+        try {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.release()
+        } catch (_: Exception) {
+        }
+        audioTrack = null
+        trackSampleRate = 0
+        trackChannels = 0
+    }
+
     private fun ensureTrack(sampleRate: Int, channels: Int): AudioTrack? {
+        if (sampleRate <= 0 || channels !in 1..2) return null
         if (audioTrack != null && trackSampleRate == sampleRate && trackChannels == channels) {
             return audioTrack
         }
@@ -518,24 +628,30 @@ class PaiVoiceClient(
         val channelMask = if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuffer = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
         if (minBuffer <= 0) return null
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    // 通话用途：和麦克风同一条通话音频路径，回声消除才对得上
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(channelMask)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuffer * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        val track = try {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        // 通话用途：和麦克风同一条通话音频路径，回声消除才对得上
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(channelMask)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuffer * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        } catch (e: Exception) {
+            // 采样率/声道不合法时 Builder 会抛，不接住会把播放协程打死、playing 卡在 true
+            Log.w(TAG, "AudioTrack 创建失败: ${e.message}")
+            return null
+        }
         audioTrack = track
         trackSampleRate = sampleRate
         trackChannels = channels
@@ -572,6 +688,8 @@ class PaiVoiceClient(
             val chunkId = String(data, pos, 4, Charsets.US_ASCII)
             val chunkSize = buf.getInt(pos + 4)
             if (chunkSize < 0) return null
+            // chunkSize 异常大时 pos += chunkSize 会溢出成负数、循环不退出甚至越界崩溃
+            if (chunkId != "data" && chunkSize > data.size - pos - 8) return null
             when (chunkId) {
                 "fmt " -> {
                     if (pos + 8 + 16 > data.size) return null
@@ -580,7 +698,7 @@ class PaiVoiceClient(
                     bitsPerSample = buf.getShort(pos + 22).toInt()
                 }
                 "data" -> {
-                    if (bitsPerSample != 16) return null
+                    if (bitsPerSample != 16 || sampleRate <= 0 || channels !in 1..2) return null
                     val start = pos + 8
                     val len = minOf(chunkSize, data.size - start)
                     return DecodedPcm(data.copyOfRange(start, start + len), sampleRate, channels)
@@ -610,11 +728,22 @@ class PaiVoiceClient(
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
+            // 解码器卡住时不能无限循环占着播放协程，10 秒没解完就放弃这一句
+            val deadlineMs = System.currentTimeMillis() + 10_000
             while (!outputDone) {
+                if (System.currentTimeMillis() > deadlineMs) {
+                    Log.w(TAG, "下行音频解码超时，放弃这一句")
+                    return null
+                }
                 if (!inputDone) {
                     val idx = codec.dequeueInputBuffer(10_000)
                     if (idx >= 0) {
-                        val input = codec.getInputBuffer(idx)!!
+                        val input = codec.getInputBuffer(idx)
+                        if (input == null) {
+                            codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                            continue
+                        }
                         val size = extractor.readSampleData(input, 0)
                         if (size < 0) {
                             codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -633,9 +762,14 @@ class PaiVoiceClient(
                     }
                     else -> if (outIdx >= 0) {
                         if (info.size > 0) {
-                            val chunk = ByteArray(info.size)
-                            codec.getOutputBuffer(outIdx)!!.get(chunk)
-                            output.write(chunk)
+                            codec.getOutputBuffer(outIdx)?.let { outBuffer ->
+                                // 不能假设 position 是 0，要按 info.offset 取
+                                outBuffer.position(info.offset)
+                                outBuffer.limit(info.offset + info.size)
+                                val chunk = ByteArray(info.size)
+                                outBuffer.get(chunk)
+                                output.write(chunk)
+                            }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
@@ -659,8 +793,9 @@ class PaiVoiceClient(
 
     private class ByteArrayMediaDataSource(private val data: ByteArray) : MediaDataSource() {
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-            if (position >= data.size) return -1
-            val n = minOf(size, (data.size - position).toInt())
+            if (position < 0 || position >= data.size) return -1
+            val n = minOf(size, (data.size - position).toInt(), buffer.size - offset)
+            if (n <= 0) return -1
             System.arraycopy(data, position.toInt(), buffer, offset, n)
             return n
         }
@@ -681,7 +816,7 @@ class PaiVoiceClient(
     /**
      * start.providers：ASR/TTS 来自通话设置，chat 是当前聊天窗口的模型配置。
      * 字段名按各家接口的习惯命名，后端读的时候照这个结构取：
-     * - asr：provider 是 groq/siliconflow/custom，url 是 OpenAI 兼容接口的根地址，
+     * - asr：provider 是 bailian/groq/siliconflow/custom，url 是接口地址，
      *   api_key 密钥，model 模型名。
      * - tts：ElevenLabs，voice_id 声音 ID，voice_settings 里是
      *   stability/similarity_boost/style/speed/use_speaker_boost，和 ElevenLabs

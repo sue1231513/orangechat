@@ -46,13 +46,15 @@ private val BarColorCangCang = Color(0xFF5976BA)
 @Composable
 fun VoiceCallOverlayBar(
     isOnCallPage: Boolean = false,
-    onClick: () -> Unit = {}
+    onClick: () -> Unit = {},
+    modifier: Modifier = Modifier
 ) {
     val activeConvId by VoiceCallService.activeConversationId.collectAsStateWithLifecycle()
     val isCallActive = activeConvId != null && !isOnCallPage
 
     AnimatedVisibility(
         visible = isCallActive,
+        modifier = modifier,
         enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
         exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut()
     ) {
@@ -60,8 +62,8 @@ fun VoiceCallOverlayBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(36.dp)
-                .background(BarColorCangCang)
                 .clip(RoundedCornerShape(bottomStart = 0.dp, bottomEnd = 0.dp))
+                .background(BarColorCangCang)
                 .clickable { onClick() }
                 .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,

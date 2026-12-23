@@ -362,12 +362,20 @@ class RikkaAccessibilityService : AccessibilityService() {
         return false
     }
 
+    // 桌面包名缓存：内容变化事件很频繁，不能每次都查 PackageManager
+    private var cachedLauncherPkgs: Set<String> = emptySet()
+    private var cachedLauncherAtMs: Long = 0
     private fun isLauncherPkg(pkg: String): Boolean {
-        if (pkg == "com.android.systemui") return true
-        return try {
-            val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-            packageManager.queryIntentActivities(home, 0).any { it.activityInfo.packageName == pkg }
-        } catch (_: Exception) { false }
+        val now = System.currentTimeMillis()
+        if (now - cachedLauncherAtMs > 60_000) {
+            cachedLauncherAtMs = now
+            cachedLauncherPkgs = try {
+                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                packageManager.queryIntentActivities(home, 0)
+                    .map { it.activityInfo.packageName }.toSet()
+            } catch (_: Exception) { emptySet() }
+        }
+        return pkg in cachedLauncherPkgs
     }
 
     private fun isNoisyPkg(pkg: String, label: String): Boolean {
@@ -420,6 +428,8 @@ class RikkaAccessibilityService : AccessibilityService() {
         // 键盘窗口的开关/内容变化不算切软件，也不记录；只有打字事件要处理（见下面归属判定）。
         // 不挡这一层的话，键盘一弹出来前台就被记成输入法，微信打字全会被包名过滤掉。
         if (event.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED && isInputMethodPkg(pkg)) return
+        // 通知栏/锁屏等系统界面不算切软件：以前误记成「回到了系统桌面」还会清掉窗口状态
+        if (pkg == "com.android.systemui") return
         val appLabel = appLabelOf(pkg)
         if (isNoisyPkg(pkg, appLabel)) return
         val isWeChat = pkg == WECHAT_PKG
@@ -439,7 +449,8 @@ class RikkaAccessibilityService : AccessibilityService() {
         }
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                val title = event.text?.joinToString(" ")?.trim().orEmpty()
+                val rawTitle = event.text?.joinToString(" ")?.trim().orEmpty()
+                val title = if (rawTitle == appLabel) "" else rawTitle
                 if (pkg != lastForegroundPkg) {
                     typingHandler.removeCallbacks(flushTyped); flushTyped.run()
                     val from = lastForegroundPkg
@@ -460,6 +471,13 @@ class RikkaAccessibilityService : AccessibilityService() {
                     lastWindowTitle = title
                     seenTexts.clear()
                     cancelPendingOcr()
+                    // 只直播不落盘：通话中换页面/换聊天窗口 Eli 当下知道，
+                    // 普通聊天注入不带这种细碎动向
+                    me.rerere.rikkahub.realtime.RealtimeInjection.emitLive(
+                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH,
+                        appLabel, title,
+                        "在${appLabel}打开了「$title」窗口"
+                    )
                 }
                 if (isWeChat) {
                     snapshotTexts(appLabel, pkg, force = true)
@@ -513,8 +531,8 @@ class RikkaAccessibilityService : AccessibilityService() {
                         adoptForeground(pkg)
                     } else return
                 }
-                // event.text 里也可能带新消息文字（微信常用）
-                event.text?.forEach { cs ->
+                // event.text 里也可能带新消息文字（微信常用）；密码事件的文字不记
+                if (!event.isPassword) event.text?.forEach { cs ->
                     val t = cs?.toString()?.trim().orEmpty()
                     if (t.length in 2..200 && seenTexts.add(t)) {
                         me.rerere.rikkahub.realtime.RealtimeInjection.record(
@@ -553,12 +571,13 @@ class RikkaAccessibilityService : AccessibilityService() {
 
     private fun collectTexts(node: AccessibilityNodeInfo, out: MutableList<String>, depth: Int) {
         if (depth > 20 || out.size > 200) return
-        if (!node.isPassword) {
+        // 密码节点整棵不读（含子节点）；不可见节点（离屏/隐藏的旧内容）不读
+        if (node.isPassword || !node.isVisibleToUser) return
+        // 输入框里的草稿不进快照（打字走防抖那条记最终文本，草稿删改过程不该留存）；
+        // hintText 是占位提示不是内容，也不记
+        if (!node.isEditable) {
             node.text?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
             node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
-            if (android.os.Build.VERSION.SDK_INT >= 26) {
-                node.hintText?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
-            }
         }
         for (i in 0 until node.childCount) {
             node.getChild(i)?.let { collectTexts(it, out, depth + 1) }

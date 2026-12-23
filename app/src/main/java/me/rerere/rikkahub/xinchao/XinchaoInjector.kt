@@ -44,6 +44,8 @@ object XinchaoInjector {
                 Log.d(TAG, "Signal handled by triggerSystemReply, not queuing")
             } else {
                 pendingSignals.offer(signal)
+                // 没人消费时别无限攒：只留最近 10 条，旧信号过期注入反而误导
+                while (pendingSignals.size > 10) pendingSignals.poll()
                 Log.d(TAG, "Signal queued for next generation")
             }
             // 已处理或已排队都算正确会话接受，桥才可以严格 ACK（照源码 runner.js）

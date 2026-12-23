@@ -23,7 +23,8 @@ data class PaiVoiceConfig(
     // 服务器用自签名证书时必须打开，否则 wss 连不上；关掉则走系统证书校验。
     val allowSelfSignedCert: Boolean = true,
 
-    // ---- ASR（语音转文字）：groq / siliconflow（硅基流动）/ custom（自定义） ----
+    // ---- ASR（语音转文字）：bailian（阿里云百炼）/ groq / siliconflow（硅基流动）/ custom（自定义）
+    // 提供商/地址/模型/钥匙全部自由填写，下面的默认值只是打开设置页时预填，不限制改。 ----
     val asrProvider: String = ASR_PROVIDER_GROQ,
     val asrUrl: String = ASR_GROQ_URL,
     val asrApiKey: String = "",
@@ -46,6 +47,7 @@ data class PaiVoiceConfig(
         const val DEFAULT_URL = "wss://45.152.65.173:8783/ws"
 
         // ASR 提供商标识，存进本地、也原样发给后端，别改字符串值。
+        const val ASR_PROVIDER_BAILIAN = "bailian"
         const val ASR_PROVIDER_GROQ = "groq"
         const val ASR_PROVIDER_SILICONFLOW = "siliconflow"
         const val ASR_PROVIDER_CUSTOM = "custom"
@@ -55,6 +57,9 @@ data class PaiVoiceConfig(
         const val ASR_GROQ_MODEL = "whisper-large-v3-turbo"
         const val ASR_SILICONFLOW_URL = "https://api.siliconflow.cn/v1"
         const val ASR_SILICONFLOW_MODEL = "FunAudioLLM/SenseVoiceSmall"
+        // 百炼地址留空时 AsrClient 会按模型拼她业务空间的默认路径；这里预填 inference 地址方便看。
+        const val ASR_BAILIAN_URL = "wss://ws-j0d35q9jai174ox1.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+        const val ASR_BAILIAN_MODEL = "qwen-audio-3.1-asr-flash-streaming"
 
         // TTS（ElevenLabs）默认接口地址和模型。
         const val TTS_DEFAULT_URL = "https://api.elevenlabs.io"
@@ -62,6 +67,7 @@ data class PaiVoiceConfig(
 
         /** 切换 ASR 提供商时自动填的默认地址；自定义没有默认，返回空串。 */
         fun asrDefaultUrl(provider: String): String = when (provider) {
+            ASR_PROVIDER_BAILIAN -> ASR_BAILIAN_URL
             ASR_PROVIDER_GROQ -> ASR_GROQ_URL
             ASR_PROVIDER_SILICONFLOW -> ASR_SILICONFLOW_URL
             else -> ""
@@ -69,6 +75,7 @@ data class PaiVoiceConfig(
 
         /** 切换 ASR 提供商时自动填的默认模型；自定义没有默认，返回空串。 */
         fun asrDefaultModel(provider: String): String = when (provider) {
+            ASR_PROVIDER_BAILIAN -> ASR_BAILIAN_MODEL
             ASR_PROVIDER_GROQ -> ASR_GROQ_MODEL
             ASR_PROVIDER_SILICONFLOW -> ASR_SILICONFLOW_MODEL
             else -> ""
@@ -92,12 +99,17 @@ data class PaiVoiceConfig(
         private const val KEY_TTS_SPEED = "tts_speed"
         private const val KEY_TTS_USE_SPEAKER_BOOST = "tts_use_speaker_boost"
 
+        // NaN/无穷大夹不回范围内（coerceIn 对 NaN 返回 NaN），
+        // 而 JSONObject.put(Double.NaN) 会抛异常，所以先兜底成默认值再夹范围
+        private fun Float.finiteIn(default: Float, min: Float, max: Float): Float =
+            (if (isFinite()) this else default).coerceIn(min, max)
+
         fun load(context: Context): PaiVoiceConfig {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val asrProvider = prefs.getString(KEY_ASR_PROVIDER, ASR_PROVIDER_GROQ)
                 ?.takeIf {
-                    it == ASR_PROVIDER_GROQ || it == ASR_PROVIDER_SILICONFLOW ||
-                        it == ASR_PROVIDER_CUSTOM
+                    it == ASR_PROVIDER_BAILIAN || it == ASR_PROVIDER_GROQ ||
+                        it == ASR_PROVIDER_SILICONFLOW || it == ASR_PROVIDER_CUSTOM
                 } ?: ASR_PROVIDER_GROQ
             return PaiVoiceConfig(
                 url = prefs.getString(KEY_URL, DEFAULT_URL)?.ifBlank { DEFAULT_URL } ?: DEFAULT_URL,
@@ -112,18 +124,18 @@ data class PaiVoiceConfig(
                 ttsApiKey = prefs.getString(KEY_TTS_API_KEY, "") ?: "",
                 ttsVoiceId = prefs.getString(KEY_TTS_VOICE_ID, "") ?: "",
                 ttsModel = prefs.getString(KEY_TTS_MODEL, null) ?: TTS_DEFAULT_MODEL,
-                ttsStability = prefs.getFloat(KEY_TTS_STABILITY, 0.5f).coerceIn(0f, 1f),
-                ttsSimilarityBoost = prefs.getFloat(KEY_TTS_SIMILARITY_BOOST, 0.75f).coerceIn(0f, 1f),
-                ttsStyle = prefs.getFloat(KEY_TTS_STYLE, 0f).coerceIn(0f, 1f),
-                ttsSpeed = prefs.getFloat(KEY_TTS_SPEED, 1.0f).coerceIn(0.7f, 1.2f),
+                ttsStability = prefs.getFloat(KEY_TTS_STABILITY, 0.5f).finiteIn(0.5f, 0f, 1f),
+                ttsSimilarityBoost = prefs.getFloat(KEY_TTS_SIMILARITY_BOOST, 0.75f).finiteIn(0.75f, 0f, 1f),
+                ttsStyle = prefs.getFloat(KEY_TTS_STYLE, 0f).finiteIn(0f, 0f, 1f),
+                ttsSpeed = prefs.getFloat(KEY_TTS_SPEED, 1.0f).finiteIn(1.0f, 0.7f, 1.2f),
                 ttsUseSpeakerBoost = prefs.getBoolean(KEY_TTS_USE_SPEAKER_BOOST, true),
             )
         }
 
         fun save(context: Context, config: PaiVoiceConfig) {
             val provider = config.asrProvider.takeIf {
-                it == ASR_PROVIDER_GROQ || it == ASR_PROVIDER_SILICONFLOW ||
-                    it == ASR_PROVIDER_CUSTOM
+                it == ASR_PROVIDER_BAILIAN || it == ASR_PROVIDER_GROQ ||
+                    it == ASR_PROVIDER_SILICONFLOW || it == ASR_PROVIDER_CUSTOM
             } ?: ASR_PROVIDER_GROQ
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .putString(KEY_URL, config.url.trim().ifBlank { DEFAULT_URL })
@@ -145,10 +157,10 @@ data class PaiVoiceConfig(
                 .putString(KEY_TTS_API_KEY, config.ttsApiKey.trim())
                 .putString(KEY_TTS_VOICE_ID, config.ttsVoiceId.trim())
                 .putString(KEY_TTS_MODEL, config.ttsModel.trim().ifBlank { TTS_DEFAULT_MODEL })
-                .putFloat(KEY_TTS_STABILITY, config.ttsStability.coerceIn(0f, 1f))
-                .putFloat(KEY_TTS_SIMILARITY_BOOST, config.ttsSimilarityBoost.coerceIn(0f, 1f))
-                .putFloat(KEY_TTS_STYLE, config.ttsStyle.coerceIn(0f, 1f))
-                .putFloat(KEY_TTS_SPEED, config.ttsSpeed.coerceIn(0.7f, 1.2f))
+                .putFloat(KEY_TTS_STABILITY, config.ttsStability.finiteIn(0.5f, 0f, 1f))
+                .putFloat(KEY_TTS_SIMILARITY_BOOST, config.ttsSimilarityBoost.finiteIn(0.75f, 0f, 1f))
+                .putFloat(KEY_TTS_STYLE, config.ttsStyle.finiteIn(0f, 0f, 1f))
+                .putFloat(KEY_TTS_SPEED, config.ttsSpeed.finiteIn(1.0f, 0.7f, 1.2f))
                 .putBoolean(KEY_TTS_USE_SPEAKER_BOOST, config.ttsUseSpeakerBoost)
                 .apply()
         }

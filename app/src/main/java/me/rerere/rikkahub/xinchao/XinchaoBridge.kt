@@ -152,12 +152,17 @@ class XinchaoBridge(private val onSignal: (BridgeSignal) -> Boolean) {
                                 injectWithBoundedRetry(envelope)
                             } catch (e: Exception) {
                                 Log.e(TAG, "delivery remains pending ${event.deliveryId}: ${e.message}")
-                                reportFailure(event.deliveryId, "injector_failed")
+                                // 回报告失败只记日志，不许把整条 SSE 流带崩重连
+                                try { reportFailure(event.deliveryId, "injector_failed") }
+                                catch (ackError: Exception) { Log.w(TAG, "reportFailure failed ${event.deliveryId}: ${ackError.message}") }
                                 continue
                             }
-                            acknowledge(event.deliveryId)
+                            // 先记已处理再 ACK：ACK 失败时本流内不重复注入，
+                            // 也不因 ACK 一次失败就断流（服务端重递时靠它自己的 pending 机制）
                             handled.add(event.deliveryId)
                             if (handled.size > 1024) handled.remove(handled.first())
+                            try { acknowledge(event.deliveryId) }
+                            catch (ackError: Exception) { Log.w(TAG, "ACK failed ${event.deliveryId}: ${ackError.message}") }
                             Log.i(TAG, "delivery acknowledged ${event.deliveryId}")
                         }
                     }

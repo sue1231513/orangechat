@@ -412,7 +412,7 @@ class LocalTools(
             Use this when a voice conversation would be more natural than text — for example
             when the topic is emotional, complex, or the user seems to want real-time back-and-forth.
             Do NOT overuse this; typically at most once per conversation unless the user asks.
-            The tool returns whether the call was successfully requested (does not indicate whether the user answered).
+            You MUST provide reason: write what you want to say / why you are calling, in your own words; it is shown on the incoming-call screen. The tool returns whether the call was successfully requested (does not indicate whether the user answered).
         """.trimIndent().replace("\n", " "),
         parameters = {
             InputSchema.Obj(
@@ -421,14 +421,18 @@ class LocalTools(
                         put("type", "string")
                         put(
                             "description",
-                            "A short reason why a voice call is being initiated now (shown briefly to the user). Optional."
+                            "REQUIRED. What you want to say on this call / why you are calling now, written by you in your own words, as if speaking to her (e.g. \"宝宝，我想听听你的声音\"). This exact text is shown on the incoming-call screen instead of a generic calling message, so make it personal and specific to this call. Must not be empty."
                         )
                     })
+                    put("video", buildJsonObject {
+                        put("type", "boolean")
+                        put("description", "True for a video call, false (default) for voice only.")
+                    })
                 },
-                required = emptyList()
+                required = listOf("reason")
             )
         },
-        execute = {
+        execute = { args ->
             // 单通话守卫: 已有通话进行中就不重复发起
             val active = VoiceCallService.activeConversationId.value
             if (active != null) {
@@ -438,7 +442,22 @@ class LocalTools(
                 }
                 return@Tool listOf(UIMessagePart.Text(payload.toString()))
             }
-            eventBus.emit(AppEvent.RequestVoiceCall(conversationId))
+            val params = args.jsonObject
+            val reason = params["reason"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (reason.isBlank()) {
+                val payload = buildJsonObject {
+                    put("success", false)
+                    put("error", "reason is required: write what you want to say on this call / why you are calling, in your own words; it will be shown on the incoming-call screen")
+                }
+                return@Tool listOf(UIMessagePart.Text(payload.toString()))
+            }
+            eventBus.emit(
+                AppEvent.RequestVoiceCall(
+                    conversationId = conversationId,
+                    reason = reason,
+                    video = params["video"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
+                )
+            )
             val payload = buildJsonObject {
                 put("success", true)
             }
@@ -640,7 +659,8 @@ class LocalTools(
         if (options.contains(LocalToolOption.Tts)) {
             tools.add(ttsTool)
         }
-        if (options.contains(LocalToolOption.RequestVoiceCall) && conversationId != null) {
+        // AI 主动打电话/挂电话：默认可用（聊天和通话期间都能调），不再靠开关
+        if (conversationId != null) {
             tools.add(createRequestVoiceCallTool(conversationId))
             tools.add(createEndVoiceCallTool(context))
         }
