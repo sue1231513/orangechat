@@ -74,17 +74,17 @@ object ActiveCallContext {
         val who = when {
             ended.answered && ended.endedBy == "user" -> "她刚刚挂断了你们的$kind"
             !ended.answered && ended.incoming && ended.endedBy == "user" ->
-                "她挂断拒接了你打来的$kind，没有接听"
+                "她挂断拒接了你打来的${kind}，没有接听"
             !ended.answered && !ended.incoming && ended.endedBy == "user" ->
-                "她给你打$kind后在你接听前挂断取消了"
+                "她给你打${kind}后在你接听前挂断取消了"
             ended.answered && ended.endedBy == "assistant" -> "你刚刚挂断了你们的$kind"
             !ended.answered && ended.incoming && ended.endedBy == "assistant" ->
-                "你打给她的$kind在她接听前被你自己挂断取消了"
+                "你打给她的${kind}在她接听前被你自己挂断取消了"
             !ended.answered && !ended.incoming && ended.endedBy == "assistant" ->
-                "她打给你的$kind被你在响铃时挂断拒接了，没有接听"
-            ended.endedBy == "timeout" -> "对方长时间没接已取消：你打来的$kind她犹豫了很久一直没接，等到超时，这通电话已经取消了"
-            ended.endedBy == "disconnect" -> "你们的$kind因连接断开结束了"
-            else -> "你们的$kind已经结束了"
+                "她打给你的${kind}被你在响铃时挂断拒接了，没有接听"
+            ended.endedBy == "timeout" -> "对方长时间没接已取消：你打来的${kind}她犹豫了很久一直没接，等到超时，这通电话已经取消了"
+            ended.endedBy == "disconnect" -> "你们的${kind}因连接断开结束了"
+            else -> "你们的${kind}已经结束了"
         }
         val summary = ended.summaryText.trim().takeIf { it.isNotBlank() }
             ?.let { "聊天框灰字记录是「$it」。" } ?: ""
@@ -153,9 +153,9 @@ object ActiveCallContext {
         val answeredAt = current.answeredAtMs
         return if (answeredAt == null) {
             val ringing = if (current.incoming) {
-                "你刚给她打了$kind，正在等她接听，还没有接通。"
+                "你刚给她打了${kind}，正在等她接听，还没有接通。"
             } else {
-                "她刚给你打了$kind，正在响铃等你决定接不接，还没有接通。"
+                "她刚给你打了${kind}，正在响铃等你决定接不接，还没有接通。"
             }
             "\n\n[当前通话状态 · 后台静默带入，她看不见这一段] $ringing" +
                 "不要假装已经在通话里，也不要报通话时长。" + MARKER_NOTE + EMOTION_TAG_HINT
@@ -191,7 +191,7 @@ object ActiveCallContext {
             "这是语音通话，你听她说话，看不到画面，不要假装看见她。"
         }
         return "\n\n[当前通话状态 · 后台静默带入，她看不见这一段] " +
-            "你现在正在和她进行$kind，$durationText。$direction。" +
+            "你现在正在和她进行${kind}，$durationText。$direction。" +
             "这不是普通打字聊天：她的话是实时说给你听的（也可能在通话界面打字），" +
             "你的回复会被念出来。像真人打电话一样自然回应：短句、口语、一次别说太长，" +
             "不要 markdown、标题、列表、代码块、链接或舞台说明，不要复述这段状态，" +
