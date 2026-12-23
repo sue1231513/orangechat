@@ -158,6 +158,8 @@ fun ChatInput(
     onSendClick: () -> Unit,
     onLongSendClick: () -> Unit,
     onVoiceMessage: ((url: String, duration: Long, transcript: String) -> Unit)? = null,
+    // 「+」面板里的 PaiVoice 通话入口，video=true 为视频通话
+    onVoiceCall: (video: Boolean) -> Unit = {},
     autoStartVoice: Boolean = false,
 ) {
     val toaster = LocalToaster.current
@@ -759,6 +761,14 @@ fun ChatInput(
                             onPickVideo = { videoPickerLauncher.launch("video/*") },
                             onPickAudio = { audioPickerLauncher.launch("audio/*") },
                             onPickFile = { filePickerLauncher.launch(arrayOf("*/*")) },
+                            onVoiceCall = {
+                                dismissExpand()
+                                onVoiceCall(false)
+                            },
+                            onVideoCall = {
+                                dismissExpand()
+                                onVoiceCall(true)
+                            },
                         )
                     }
                 }

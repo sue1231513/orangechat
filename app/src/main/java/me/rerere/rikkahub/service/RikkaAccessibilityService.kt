@@ -12,6 +12,8 @@ import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
 import android.os.Handler
+import android.os.Looper
+import android.content.Intent
 import android.os.HandlerThread
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
@@ -88,68 +90,132 @@ class RikkaAccessibilityService : AccessibilityService() {
     private var lastSnapshotAtMs: Long = 0
     private val seenTexts = LinkedHashSet<String>()
 
+    // 输入法轨迹不记：打字先攒着，停顿 1.5 秒后只记最终文本（拼音过程被覆盖掉）
+    private val typingHandler = Handler(Looper.getMainLooper())
+    private var pendingTyped: Triple<String, String, String>? = null // app, title, text
+    private val flushTyped = Runnable {
+        pendingTyped?.let { (app, title, text) ->
+            // 纯拼音轨迹（全小写字母+空格且没上屏）不记
+            if (!text.matches(Regex("[a-zA-Z ]+"))) {
+                me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                    me.rerere.rikkahub.realtime.RealtimeInjection.Category.CHAT,
+                    app, title, "她打字：$text"
+                )
+            }
+        }
+        pendingTyped = null
+    }
+    private fun queueTyped(app: String, title: String, text: String) {
+        pendingTyped = Triple(app, title, text)
+        typingHandler.removeCallbacks(flushTyped)
+        typingHandler.postDelayed(flushTyped, 1500)
+    }
+
+    private fun isLauncherPkg(pkg: String): Boolean {
+        if (pkg == "com.android.systemui") return true
+        return try {
+            val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            packageManager.queryIntentActivities(home, 0).any { it.activityInfo.packageName == pkg }
+        } catch (_: Exception) { false }
+    }
+
+    private fun isNoisyPkg(pkg: String, label: String): Boolean {
+        val all = (pkg + label).lowercase()
+        return listOf("加速器", "vpn", "proxy", "accelerat", "网络加速").any { all.contains(it) }
+    }
+
+    // 原有无障碍入口：工作流前台触发 + 实时注入记录，两条都保留
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        try { recordRealtime(event) } catch (_: Exception) {}
-        // Phase 12 — feed foreground-app transitions to the workflow trigger dispatcher.
-        // We only care about TYPE_WINDOW_STATE_CHANGED and only when the package name is
-        // present. The dispatcher itself de-dupes (skips no-op transitions) and dispatches
-        // off-thread, so this stays fast on the AccessibilityService dispatcher.
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val pkg = event.packageName?.toString()
             if (!pkg.isNullOrBlank()) {
                 me.rerere.rikkahub.workflow.trigger.AppForegroundDispatcher.onForegroundChange(pkg)
             }
         }
+        recordRealtime(event)
     }
 
     /**
      * 实时信息注入记录（被动线）：
-     * - 软件开关：前台软件变化时记一条，带时间戳（记录侧自动带）。
-     * - 聊天内容：她在输入框打的字（TYPE_VIEW_TEXT_CHANGED，非密码框）；
-     *   窗口里新出现的文字（她发的和对方回的都在里面），带软件名+窗口标题。
-     * 橘瓣自己的窗口不记，避免把和 Eli 的对话重复注入。
+     * - 软件开关：前台变化记一条；回桌面只记「系统桌面」，不列图标。
+     * - 聊天内容：只取当前软件当前窗口（带窗口标题即备注名）；打字只留停顿后的最终文本；
+     *   快照只读活动窗口且包名须与当前软件一致，不读其他窗口/悬浮层。
+     *   微信（com.tencent.mm）特别处理：切进来立刻快照、之后更勤快照。
+     * - 切回橘瓣：不留存橘瓣内容，清掉待落盘的打字与快照去重状态，
+     *   并让注入侧丢弃切回前的聊天快照留存（记录文件保留供 realtime_query 查）。
+     * - 加速器/VPN 类不记。密码框不记。
      */
     private fun recordRealtime(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
-        if (pkg == packageName) return
+        if (pkg == packageName) {
+            // 切回橘瓣：橘瓣自己的内容一概不记；上个软件攒着没落盘的打字直接丢弃，
+            // 不许在她已经回来之后才 flush 成一条「聊天记录」
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                lastForegroundPkg != null && lastForegroundPkg != packageName
+            ) {
+                typingHandler.removeCallbacks(flushTyped)
+                pendingTyped = null
+                seenTexts.clear()
+                lastWindowTitle = ""
+                lastForegroundPkg = packageName
+                me.rerere.rikkahub.realtime.RealtimeInjection.onReturnToOrangeChat()
+            }
+            return
+        }
         val appLabel = try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
         } catch (_: Exception) { pkg }
+        if (isNoisyPkg(pkg, appLabel)) return
+        val isWeChat = pkg == "com.tencent.mm"
+        if (isLauncherPkg(pkg)) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != lastForegroundPkg) {
+                typingHandler.removeCallbacks(flushTyped); flushTyped.run()
+                lastForegroundPkg = pkg
+                lastWindowTitle = ""
+                seenTexts.clear()
+                me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                    me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH,
+                    "系统桌面", "", "回到了系统桌面"
+                )
+            }
+            return // 桌面图标文字一概不记
+        }
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 val title = event.text?.joinToString(" ")?.trim().orEmpty()
-                if (title.isNotBlank()) lastWindowTitle = title
                 if (pkg != lastForegroundPkg) {
+                    typingHandler.removeCallbacks(flushTyped); flushTyped.run()
                     val from = lastForegroundPkg
                     lastForegroundPkg = pkg
+                    // 换了软件，备注名只认新窗口的标题，不把上个软件的标题带过来
+                    lastWindowTitle = title
                     seenTexts.clear()
                     me.rerere.rikkahub.realtime.RealtimeInjection.record(
                         me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH,
                         appLabel, lastWindowTitle,
-                        if (from == null) "打开了$appLabel" else "切换到了$appLabel"
+                        if (from == null || from == packageName) "打开了$appLabel" else "切换到了$appLabel"
                     )
+                } else if (title.isNotBlank() && title != lastWindowTitle) {
+                    // 同一软件换了聊天窗口（备注名变了）：旧窗口待落盘的打字先落盘，
+                    // 快照去重按新窗口重来，记录只带当前窗口的备注名
+                    typingHandler.removeCallbacks(flushTyped); flushTyped.run()
+                    lastWindowTitle = title
+                    seenTexts.clear()
                 }
+                if (isWeChat) snapshotTexts(appLabel, pkg, force = true)
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
-                // 密码框不记
-                if (event.isPassword) return
+                // 只记当前前台软件的打字，后台软件的事件不算当前窗口内容
+                if (pkg != lastForegroundPkg || event.isPassword) return
                 val typed = event.text?.joinToString("")?.trim().orEmpty()
-                if (typed.length >= 2) {
-                    me.rerere.rikkahub.realtime.RealtimeInjection.record(
-                        me.rerere.rikkahub.realtime.RealtimeInjection.Category.CHAT,
-                        appLabel, lastWindowTitle, "她打字：$typed"
-                    )
-                }
+                if (typed.length >= 2) queueTyped(appLabel, lastWindowTitle, typed)
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                val now = System.currentTimeMillis()
-                if (now - lastSnapshotAtMs < 2000) return
-                lastSnapshotAtMs = now
-                val root = rootInActiveWindow ?: return
-                val texts = mutableListOf<String>()
-                collectTexts(root, texts, depth = 0)
-                for (t in texts) {
+                if (pkg != lastForegroundPkg) return // 只取当前软件当前窗口
+                // event.text 里也可能带新消息文字（微信常用）
+                event.text?.forEach { cs ->
+                    val t = cs?.toString()?.trim().orEmpty()
                     if (t.length in 2..200 && seenTexts.add(t)) {
                         me.rerere.rikkahub.realtime.RealtimeInjection.record(
                             me.rerere.rikkahub.realtime.RealtimeInjection.Category.CHAT,
@@ -157,15 +223,40 @@ class RikkaAccessibilityService : AccessibilityService() {
                         )
                     }
                 }
-                while (seenTexts.size > 300) seenTexts.remove(seenTexts.first())
+                snapshotTexts(appLabel, pkg, force = false, throttleMs = if (isWeChat) 800 else 2000)
             }
         }
     }
 
+    private fun snapshotTexts(appLabel: String, pkg: String, force: Boolean, throttleMs: Long = 2000) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSnapshotAtMs < throttleMs) return
+        // 只读当前软件的活动窗口：不再扫所有窗口，免得把橘瓣/悬浮层/别的软件的文字
+        // 当成当前聊天窗口内容记下来
+        val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString() != pkg) return
+        lastSnapshotAtMs = now
+        val texts = mutableListOf<String>()
+        collectTexts(root, texts, depth = 0)
+        for (t in texts) {
+            if (t.length in 2..200 && seenTexts.add(t)) {
+                me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                    me.rerere.rikkahub.realtime.RealtimeInjection.Category.CHAT,
+                    appLabel, lastWindowTitle, t
+                )
+            }
+        }
+        while (seenTexts.size > 500) seenTexts.remove(seenTexts.first())
+    }
+
     private fun collectTexts(node: AccessibilityNodeInfo, out: MutableList<String>, depth: Int) {
-        if (depth > 12 || out.size > 80) return
+        if (depth > 20 || out.size > 200) return
         if (!node.isPassword) {
             node.text?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+            node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                node.hintText?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+            }
         }
         for (i in 0 until node.childCount) {
             node.getChild(i)?.let { collectTexts(it, out, depth + 1) }

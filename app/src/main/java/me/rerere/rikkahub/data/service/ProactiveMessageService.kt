@@ -55,6 +55,7 @@ import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
 import me.rerere.rikkahub.data.ai.transformers.transforms
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
+import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.LocalTools
 import me.rerere.rikkahub.data.ai.tools.SystemTools
 import me.rerere.rikkahub.data.ai.tools.createSearchTools
@@ -562,16 +563,28 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 }
 
                 // 获取历史消息（先过滤掉悬空的工具调用消息，避免 tool_use 结构不完整触发 400）
+                // 激进/主动都要连上当前窗口最近对话上下文：contextMessageSize 设得再小，
+                // 也至少带最近 20 条，免得他对着一句话动向凭空开口、和上一句接不上
                 val historyMessages = filterInvalidToolMessages(
                     conversation?.currentMessages?.let {
                         if (assistant.contextMessageSize > 0) {
-                            it.takeLast(assistant.contextMessageSize)
+                            it.takeLast(maxOf(assistant.contextMessageSize, 20))
                         } else it
                     } ?: emptyList()
                 )
 
                 // 构建系统提示词（包含记忆 + 上下文，都放在最后面避免被网关淹没）
-                val systemPrompt = buildSystemPrompt(assistant, settings, idleMinutes, proactiveSetting.jumpIdleThresholdMinutes, isFromDeviceEvent, if (isFromDeviceEvent) deviceEventContext else contextStr) + me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock()
+                // 激进模式只带一句话流程（她打开了什么、在干啥），细节提示调 realtime_query 查，
+                // 不再整段塞实时记录；常规主动消息保持原有注入块
+                val realtimeBlock = if (isFromDeviceEvent) {
+                    me.rerere.rikkahub.realtime.RealtimeInjection.aggressiveSummaryBlock(
+                        fallbackFlow = deviceEventContext.orEmpty(),
+                        realtimeQueryAvailable = assistant.localTools.contains(LocalToolOption.RealtimeQuery),
+                    )
+                } else {
+                    me.rerere.rikkahub.realtime.RealtimeInjection.injectionBlock()
+                }
+                val systemPrompt = buildSystemPrompt(assistant, settings, idleMinutes, proactiveSetting.jumpIdleThresholdMinutes, isFromDeviceEvent, if (isFromDeviceEvent) null else contextStr) + realtimeBlock
 
                 // user message 只放简短指令（上下文已在系统提示词中）
                 val userMessage = UIMessage(
@@ -697,9 +710,16 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
 
                 Log.d(TAG, "Proactive message generated: '${replyText.take(100)}...' (${replyText.length} chars), hasToolCalls=$hasToolCalls, shouldJump=$shouldJump")
 
-                if (replyText.isBlank() || rawText.contains("[PASS]")) {
-                    // AI 选择跳过，移除本次生成的 aiMessage node（基于 id 匹配，不误删历史）
-                    Log.d(ProactiveMessageService.TAG, "AI chose to skip proactive message")
+                // 激进/主动去重：和当前窗口上一条他的回复一模一样就不发（空白差异不算新话），
+                // 按 PASS 同样处理——移除本次 node、不通知、不存外置记忆
+                val lastAssistantText = historyMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
+                    ?.parts?.filterIsInstance<UIMessagePart.Text>()
+                    ?.joinToString("\n") { it.text }?.trim().orEmpty()
+                val isDuplicateReply = replyText.isNotBlank() && lastAssistantText.isNotBlank() &&
+                    replyText.replace(Regex("\\s+"), " ") == lastAssistantText.replace(Regex("\\s+"), " ")
+                if (replyText.isBlank() || rawText.contains("[PASS]") || isDuplicateReply) {
+                    // AI 选择跳过（或与上一条重复），移除本次生成的 aiMessage node（基于 id 匹配，不误删历史）
+                    Log.d(ProactiveMessageService.TAG, "AI chose to skip proactive message (duplicate=$isDuplicateReply)")
                     val aiId = aiMessage.id
                     val session = chatService.getOrCreateSession(conversationId)
                     session.saveMutex.withLock {
@@ -885,21 +905,13 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
             }
 
             if (isFromDeviceEvent) {
-                // 激进模式设备事件触发的专用提示词 + 设备事件上下文（放在最后面，网关追加内容之后模型最后看到的就是这个）
+                // 激进模式：动向本身只以一句话流程注入（见 aggressiveSummaryBlock，拼在本提示词之后），
+                // 这里只留决定发不发所需的最小说明，不再堆事件列表和规则
                 appendLine()
                 appendLine()
-                appendLine("## ⚠️ 当前触发原因：用户手机动向（设备事件触发）")
-                appendLine("你是因为检测到用户的手机操作动向（切换应用/亮屏锁屏/回桌面）而被触发的。")
-                appendLine("请特别注意：这是设备事件触发，不是定时主动消息。根据用户的手机操作动向来决定是否发消息。")
-                appendLine("绝对不要复述上一轮的对话内容，要发新的话题或新的关心。")
-                appendLine("请根据用户的动向，自然地决定是否主动发一条消息。距离用户上次回复已过去 $idleMinutes 分钟。")
-                appendLine("如果你觉得现在没什么好说的，或者没什么有趣的话题，请只回复 [PASS] 即可。")
-                appendLine("[JUMP] 标记不会展示给用户，仅用于触发屏幕跳转。")
-                // 直接注入设备事件上下文
-                if (!deviceEventContext.isNullOrBlank()) {
-                    appendLine()
-                    appendLine(deviceEventContext)
-                }
+                appendLine("## 当前触发原因：她的手机动向（激进模式）")
+                appendLine("结合当前窗口的最近对话和下面一句话动向，自然地决定是否主动发一条消息；不要复述上一条，不要提动向来源。距离她上次回复已过去 $idleMinutes 分钟。")
+                appendLine("没什么好说的就只回复 [PASS]。[JUMP] 标记不会展示给她，仅用于触发屏幕跳转。")
             } else {
                 // 常规主动消息：上下文也注入系统提示词最后面（和激进模式一样）
                 appendLine()

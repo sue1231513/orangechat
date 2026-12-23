@@ -155,6 +155,7 @@ import me.rerere.rikkahub.ui.pages.setting.SettingProviderDetailPage
 import me.rerere.rikkahub.ui.pages.setting.SettingProviderPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSearchDetailPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSearchPage
+import me.rerere.rikkahub.ui.pages.setting.SettingPaiVoicePage
 import me.rerere.rikkahub.ui.pages.setting.SettingSpeechPage
 import me.rerere.rikkahub.ui.pages.setting.SettingWebPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSystemToolsPage
@@ -621,6 +622,10 @@ class RouteActivity : ComponentActivity() {
                                 SettingVisionPage()
                             }
 
+                            entry<Screen.SettingPaiVoice> {
+                                SettingPaiVoicePage()
+                            }
+
                             entry<Screen.SettingMcp> {
                                 SettingMcpPage()
                             }
@@ -805,6 +810,8 @@ entry<Screen.Extensions> {
                             entry<Screen.VoiceCall> { key ->
                                 VoiceCallPage(
                                     conversationId = Uuid.parse(key.conversationId),
+                                    startWithVideo = key.video,
+                                    usePaiVoice = key.usePaiVoice,
                                     onBack = { backStack.removeLastOrNull() }
                                 )
                             }
@@ -1031,6 +1038,9 @@ sealed interface Screen : NavKey {
     data object SettingVision : Screen
 
     @Serializable
+    data object SettingPaiVoice : Screen
+
+    @Serializable
     data object SettingMcp : Screen
 
     @Serializable
@@ -1133,7 +1143,13 @@ sealed interface Screen : NavKey {
     data object ExternalMemories : Screen
 
     @Serializable
-    data class VoiceCall(val conversationId: String) : Screen
+    // video: 打开就开摄像头；usePaiVoice: 走 PaiVoice 服务（聊天页「+」入口），
+    // false 保持原有通话路径（顶栏按钮、来电接听）
+    data class VoiceCall(
+        val conversationId: String,
+        val video: Boolean = false,
+        val usePaiVoice: Boolean = false,
+    ) : Screen
 
     /**
      * AI 主动发起语音通话时弹出的来电界面.

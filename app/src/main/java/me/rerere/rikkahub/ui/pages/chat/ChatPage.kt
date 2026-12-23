@@ -419,6 +419,21 @@ private fun ChatPageContent(
                     mcpManager = vm.mcpManager,
                     hazeState = hazeState,
                     autoStartVoice = autoStartVoice,
+                    onVoiceCall = { video ->
+                        // 「+」里的通话走 PaiVoice；已有通话时先挂断再打
+                        val activeId = VoiceCallService.activeConversationId.value
+                        if (activeId == null || activeId == conversation.id.toString()) {
+                            navController.navigate(
+                                Screen.VoiceCall(
+                                    conversation.id.toString(),
+                                    video = video,
+                                    usePaiVoice = true,
+                                )
+                            )
+                        } else {
+                            toaster.show("当前有通话进行中，请先挂断", type = ToastType.Warning)
+                        }
+                    },
                     onCancelClick = {
                         vm.stopGeneration()
                     },

@@ -93,7 +93,14 @@ class RikkaNotificationListenerService : NotificationListenerService() {
                     packageManager.getApplicationInfo(sbn.packageName, 0)
                 ).toString()
             } catch (_: Exception) { sbn.packageName }
-            if (text.isNotBlank() && sbn.packageName != packageName) {
+            // 只记聊天类通知，过滤系统杂通知与加速器/VPN 实时变化
+            val cat = sbn.notification.category
+            val chatPkgs = setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim",
+                "org.telegram.messenger", "com.whatsapp", "com.discord", "com.ss.android.ugc.aweme")
+            val isChat = cat == Notification.CATEGORY_MESSAGE || sbn.packageName in chatPkgs ||
+                extras.containsKey(Notification.EXTRA_MESSAGES)
+            val isOngoing = sbn.notification.flags and Notification.FLAG_ONGOING_EVENT != 0
+            if (text.isNotBlank() && sbn.packageName != packageName && isChat && !isOngoing) {
                 me.rerere.rikkahub.realtime.RealtimeInjection.record(
                     me.rerere.rikkahub.realtime.RealtimeInjection.Category.NOTIFICATION,
                     appLabel, title, text

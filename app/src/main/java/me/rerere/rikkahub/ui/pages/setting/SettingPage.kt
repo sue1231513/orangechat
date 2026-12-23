@@ -61,6 +61,7 @@ import me.rerere.hugeicons.stroke.ImageUpload
 import me.rerere.hugeicons.stroke.InLove
 import me.rerere.hugeicons.stroke.LookTop
 import me.rerere.hugeicons.stroke.McpServer
+import me.rerere.hugeicons.stroke.Call02
 import me.rerere.hugeicons.stroke.Megaphone01
 import me.rerere.hugeicons.stroke.Package
 import me.rerere.hugeicons.stroke.Pulse01
@@ -260,6 +261,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         leadingContent = { Icon(HugeIcons.ImageUpload, null) },
                         supportingContent = { Text("视频通话的画面识别模型配置") },
                         headlineContent = { Text("视觉模型") },
+                    )
+                    item(
+                        onClick = { navController.navigate(Screen.SettingPaiVoice) },
+                        leadingContent = { Icon(HugeIcons.Call02, null) },
+                        supportingContent = { Text("聊天页「+」里语音/视频通话的服务地址") },
+                        headlineContent = { Text("PaiVoice 通话") },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingMcp) },

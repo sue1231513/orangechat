@@ -32,6 +32,8 @@ import kotlin.uuid.Uuid
 import me.rerere.rikkahub.voice.VoiceCallManager
 import me.rerere.rikkahub.voice.VoiceCallManagerState
 import me.rerere.rikkahub.voice.VisionChain
+import me.rerere.rikkahub.voice.PaiVoiceClient
+import me.rerere.rikkahub.voice.PaiVoiceConfig
 
 private const val TAG = "VoiceCallService"
 
@@ -57,6 +59,10 @@ class VoiceCallService : Service(), KoinComponent {
 
     // ========== 核心模块 ==========
     private var voiceManager: VoiceCallManager? = null
+    // PaiVoice 后端（聊天页「+」入口）：和原有 VoiceCallManager 二选一，不同时跑
+    private var paiVoiceClient: PaiVoiceClient? = null
+    private var usePaiVoice = false
+    private var paiVoiceFrameJob: Job? = null
     private var customTtsState: CustomTtsState? = null
     private var visionChain: VisionChain? = null
     
@@ -147,7 +153,12 @@ class VoiceCallService : Service(), KoinComponent {
         try {
             val uuid = Uuid.parse(convIdStr)
             val isIncoming = intent.getBooleanExtra("incoming", false)
-            startCall(conversationId = uuid, incomingCall = isIncoming)
+            startCall(
+                conversationId = uuid,
+                videoMode = if (intent.getBooleanExtra("video", false)) VideoMode.Live else VideoMode.Off,
+                incomingCall = isIncoming,
+                usePaiVoice = intent.getBooleanExtra("paiVoice", false),
+            )
         } catch (e: Exception) {
             Log.e(TAG, "启动通话失败", e)
             stopSelf()
@@ -173,7 +184,8 @@ class VoiceCallService : Service(), KoinComponent {
     fun startCall(
         conversationId: Uuid,
         videoMode: VideoMode = VideoMode.Off,
-        incomingCall: Boolean = false
+        incomingCall: Boolean = false,
+        usePaiVoice: Boolean = false
     ) {
         if (isInCall()) {
             Log.w(TAG, "已在通话中")
@@ -181,6 +193,7 @@ class VoiceCallService : Service(), KoinComponent {
         }
         
         this.conversationId = conversationId
+        this.usePaiVoice = usePaiVoice
         this.generation = 0
         this.callStartTime = System.currentTimeMillis()
         this.aiHungUp = false
@@ -196,12 +209,17 @@ class VoiceCallService : Service(), KoinComponent {
             )
         }
         
-        // 初始化语音管理器
-        initVoiceManager()
-        
-        // 初始化视觉链
-        if (videoMode != VideoMode.Off) {
-            initVisionChain()
+        if (usePaiVoice) {
+            // PaiVoice：ASR/回复/TTS/视觉都在服务端，本地只推 PCM 和帧
+            initPaiVoiceClient()
+        } else {
+            // 初始化语音管理器
+            initVoiceManager()
+
+            // 初始化视觉链
+            if (videoMode != VideoMode.Off) {
+                initVisionChain()
+            }
         }
         
         // 启动前台服务
@@ -211,11 +229,15 @@ class VoiceCallService : Service(), KoinComponent {
         if (incomingCall) {
             startCallingMonitor()
         } else {
-            startConversationMonitor()
+            if (!usePaiVoice) startConversationMonitor()
             startCallTimer()
-            
-            serviceScope.launch {
-                voiceManager?.startCall()
+
+            if (usePaiVoice) {
+                startPaiVoiceClient()
+            } else {
+                serviceScope.launch {
+                    voiceManager?.startCall()
+                }
             }
         }
         
@@ -233,10 +255,16 @@ class VoiceCallService : Service(), KoinComponent {
         timerJob?.cancel()
         cameraJob?.cancel()
         callingMonitorJob?.cancel()
-        
-        // 停止语音管理器
+        paiVoiceFrameJob?.cancel()
+        paiVoiceFrameJob = null
+
+        // 停止语音管理器 / PaiVoice 客户端（发 hangup 并放麦克风）
         voiceManager?.stopCall()
         voiceManager = null
+        paiVoiceClient?.hangup()
+        paiVoiceClient = null
+        usePaiVoice = false
+        restoreAudioMode()
         
         // 清理视觉链
         visionChain = null
@@ -264,12 +292,16 @@ class VoiceCallService : Service(), KoinComponent {
         callingMonitorJob?.cancel()
         
         _uiState.update { it.copy(status = VoiceCallStatus.Listening) }
-        
-        startConversationMonitor()
+
+        if (!usePaiVoice) startConversationMonitor()
         startCallTimer()
-        
-        serviceScope.launch {
-            voiceManager?.startCall()
+
+        if (usePaiVoice) {
+            startPaiVoiceClient()
+        } else {
+            serviceScope.launch {
+                voiceManager?.startCall()
+            }
         }
         
         Log.d(TAG, "来电已接听")
@@ -289,6 +321,7 @@ class VoiceCallService : Service(), KoinComponent {
     fun toggleMute() {
         isMuted = !isMuted
         voiceManager?.mute(isMuted)
+        paiVoiceClient?.setMuted(isMuted)
         _uiState.update { it.copy(isMuted = isMuted) }
         Log.d(TAG, "静音状态: $isMuted")
     }
@@ -316,8 +349,18 @@ class VoiceCallService : Service(), KoinComponent {
         }
         
         _uiState.update { it.copy(videoMode = next) }
-        
-        if (next == VideoMode.Off) {
+
+        if (usePaiVoice) {
+            // PaiVoice 协议：video 开关 + video_mode，帧走 frame 消息（见 startPaiVoiceFrameLoop）
+            paiVoiceClient?.setVideo(next != VideoMode.Off)
+            if (next != VideoMode.Off) {
+                paiVoiceClient?.setVideoMode(companion = next == VideoMode.Companion)
+                startPaiVoiceFrameLoop()
+            } else {
+                paiVoiceFrameJob?.cancel()
+                paiVoiceFrameJob = null
+            }
+        } else if (next == VideoMode.Off) {
             cameraJob?.cancel()
             cameraJob = null
         } else if (cameraJob == null) {
@@ -368,6 +411,130 @@ class VoiceCallService : Service(), KoinComponent {
         visionChain = VisionChain()
         
         startCameraCapture()
+    }
+
+    // ========== PaiVoice 后端 ==========
+
+    /**
+     * 建 PaiVoice 客户端并把事件映射到现有通话 UI 状态（复用 VoiceCallPage）。
+     * 对话只进通话界面，不写回聊天记录——回复端在服务端，不经过 ChatService。
+     */
+    private fun initPaiVoiceClient() {
+        paiVoiceClient = PaiVoiceClient(
+            config = PaiVoiceConfig.load(this),
+            listener = object : PaiVoiceClient.Listener {
+                override fun onState(mode: String, callSessionId: String?) {
+                    _uiState.update {
+                        it.copy(
+                            status = when (mode) {
+                                "thinking" -> VoiceCallStatus.Processing
+                                "speaking" -> VoiceCallStatus.Speaking
+                                "listening" -> VoiceCallStatus.Listening
+                                else -> it.status
+                            },
+                            errorMessage = if (mode == "listening") null else it.errorMessage,
+                        )
+                    }
+                }
+
+                override fun onTranscript(text: String) {
+                    if (text.isBlank()) return
+                    dialogueLines.add(DialogueLine(speaker = "user", text = text))
+                    updateDialogueUI()
+                }
+
+                override fun onReplyText(text: String, generationId: Long) {
+                    if (text.isBlank()) return
+                    // 服务端整句下发 reply_text；若将来流式下发，前缀续写时更新同一行
+                    val last = dialogueLines.lastOrNull { it.speaker == "assistant" }
+                    if (last != null && text.startsWith(last.text) &&
+                        System.currentTimeMillis() - last.timestamp < 30_000
+                    ) {
+                        dialogueLines[dialogueLines.lastIndexOf(last)] = last.copy(text = text)
+                    } else {
+                        dialogueLines.add(DialogueLine(speaker = "assistant", text = text))
+                    }
+                    updateDialogueUI()
+                }
+
+                override fun onObservation(text: String) {
+                    _uiState.update { it.copy(lastFrameDescription = text) }
+                }
+
+                override fun onNothingHeard() {
+                    _uiState.update { it.copy(errorMessage = "没听清，再说一次") }
+                }
+
+                override fun onError(message: String) {
+                    Log.w(TAG, "PaiVoice 错误: $message")
+                    _uiState.update { it.copy(errorMessage = message) }
+                }
+
+                override fun onClosed(reason: String) {
+                    // 断线不自动关界面：留在通话页显示原因，用户点挂断退出
+                    _uiState.update {
+                        it.copy(
+                            status = VoiceCallStatus.Error,
+                            errorMessage = "连接已断开：$reason",
+                        )
+                    }
+                    paiVoiceFrameJob?.cancel()
+                    paiVoiceFrameJob = null
+                }
+
+                override fun onPlayingChanged(playing: Boolean) {
+                    _uiState.update {
+                        it.copy(
+                            status = if (playing) VoiceCallStatus.Speaking
+                            else if (it.status == VoiceCallStatus.Speaking) VoiceCallStatus.Listening
+                            else it.status
+                        )
+                    }
+                }
+
+                override fun onLevel(rms: Float) {
+                    _uiState.update {
+                        it.copy(amplitudes = (it.amplitudes + rms).takeLast(60))
+                    }
+                }
+            },
+        )
+    }
+
+    private fun startPaiVoiceClient() {
+        // 通话音频模式 + 默认扬声器，和界面上 isSpeakerOn 的初始状态对齐
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        @Suppress("DEPRECATION")
+        audioManager.isSpeakerphoneOn = _uiState.value.isSpeakerOn
+        paiVoiceClient?.setMuted(isMuted)
+        paiVoiceClient?.start(initialVideo = _uiState.value.isVideoOn)
+        if (_uiState.value.isVideoOn) startPaiVoiceFrameLoop()
+    }
+
+    /**
+     * 视频抽帧：实时模式 5 秒一帧、陪伴模式 20 秒一帧（和浏览器客户端一致），
+     * JPEG 走协议 frame 消息，画面变化判断和描述都在服务端做。
+     * 注意：预览（CameraPreview）和这里的拍照共用摄像头，和原 VisionChain 路径一样，
+     * 个别机型可能抢占失败，失败时只是这一帧不发，语音不受影响。
+     */
+    private fun startPaiVoiceFrameLoop() {
+        paiVoiceFrameJob?.cancel()
+        paiVoiceFrameJob = serviceScope.launch {
+            while (isActive && _uiState.value.isVideoOn) {
+                val jpeg = captureCurrentFrame()
+                if (jpeg != null) paiVoiceClient?.sendFrame(jpeg)
+                delay(if (_uiState.value.videoMode == VideoMode.Companion) 20_000 else 5_000)
+            }
+        }
+    }
+
+    private fun restoreAudioMode() {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioManager.mode = AudioManager.MODE_NORMAL
+        } catch (_: Exception) {
+        }
     }
     
     // ========== 用户输入处理 ==========
@@ -532,7 +699,8 @@ class VoiceCallService : Service(), KoinComponent {
             return null
         }
         
-        val useFront = _uiState.value.videoMode == VideoMode.Companion
+        val useFront = if (usePaiVoice) _uiState.value.isFrontCamera
+        else _uiState.value.videoMode == VideoMode.Companion
         
         return try {
             val result = cameraService.capturePhoto(

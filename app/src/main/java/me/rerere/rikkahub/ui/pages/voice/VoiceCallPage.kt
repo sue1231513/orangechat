@@ -53,6 +53,7 @@ import me.rerere.hugeicons.stroke.VideoOff
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.service.VoiceCallService
+import me.rerere.rikkahub.ui.components.ui.permission.PermissionCamera
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionRecordAudio
 import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
 import kotlin.uuid.Uuid
@@ -70,10 +71,23 @@ private val ColorHangUp = Color(0xFFE5484D)
 private val ColorVideoOn = Color(0xFF4CAF50)
 
 @Composable
-fun VoiceCallPage(conversationId: Uuid, onBack: () -> Unit) {
+fun VoiceCallPage(
+    conversationId: Uuid,
+    // 聊天页「+」入口：打开就开摄像头 / 走 PaiVoice 服务；顶栏与来电保持原路径
+    startWithVideo: Boolean = false,
+    usePaiVoice: Boolean = false,
+    onBack: () -> Unit,
+) {
     val context = LocalContext.current
     var boundService by remember { mutableStateOf<VoiceCallService?>(null) }
     val asrPermission = rememberPermissionState(PermissionRecordAudio)
+    val cameraPermission = rememberPermissionState(PermissionCamera)
+
+    fun startServiceIntent() = Intent(context, VoiceCallService::class.java).apply {
+        putExtra("conversationId", conversationId.toString())
+        putExtra("video", startWithVideo)
+        putExtra("paiVoice", usePaiVoice)
+    }
     
     val connection = remember {
         object : ServiceConnection {
@@ -89,10 +103,7 @@ fun VoiceCallPage(conversationId: Uuid, onBack: () -> Unit) {
     DisposableEffect(conversationId) {
         if (VoiceCallService.activeConversationId.value != conversationId.toString()) {
             if (asrPermission.allRequiredPermissionsGranted) {
-                val intent = Intent(context, VoiceCallService::class.java).apply {
-                    putExtra("conversationId", conversationId.toString())
-                }
-                context.startService(intent)
+                context.startService(startServiceIntent())
             }
         }
         val intent = Intent(context, VoiceCallService::class.java)
@@ -105,18 +116,23 @@ fun VoiceCallPage(conversationId: Uuid, onBack: () -> Unit) {
     }
     
     LaunchedEffect(asrPermission.allRequiredPermissionsGranted) {
-        if (asrPermission.allRequiredPermissionsGranted && 
+        if (asrPermission.allRequiredPermissionsGranted &&
             VoiceCallService.activeConversationId.value == null) {
-            val intent = Intent(context, VoiceCallService::class.java).apply {
-                putExtra("conversationId", conversationId.toString())
-            }
-            context.startService(intent)
+            context.startService(startServiceIntent())
+        }
+        // 视频通话：麦克风拿到后再补要摄像头权限（两个弹窗不能同时弹）
+        if (asrPermission.allRequiredPermissionsGranted && startWithVideo &&
+            !cameraPermission.allRequiredPermissionsGranted
+        ) {
+            cameraPermission.requestPermissions()
         }
     }
     
-    LaunchedEffect(Unit) { 
+    LaunchedEffect(Unit) {
         if (!asrPermission.allRequiredPermissionsGranted) {
-            asrPermission.requestPermissions() 
+            asrPermission.requestPermissions()
+        } else if (startWithVideo && !cameraPermission.allRequiredPermissionsGranted) {
+            cameraPermission.requestPermissions()
         }
     }
     
@@ -325,7 +341,13 @@ fun VoiceCallPage(conversationId: Uuid, onBack: () -> Unit) {
                 CallBtn(
                     icon = if (uiState.isVideoOn) HugeIcons.Video01 else HugeIcons.VideoOff,
                     label = if (uiState.isVideoOn) "关摄像头" else "摄像头",
-                    onClick = { boundService?.toggleVideoMode() },
+                    onClick = {
+                        // 开摄像头前先要权限，不然预览和抽帧都是黑的
+                        if (!uiState.isVideoOn && !cameraPermission.allRequiredPermissionsGranted) {
+                            cameraPermission.requestPermissions()
+                        }
+                        boundService?.toggleVideoMode()
+                    },
                     bg = if (uiState.isVideoOn) ColorVideoOn.copy(alpha = 0.3f) 
                          else Color.White.copy(alpha = 0.15f),
                     tint = Color.White,
