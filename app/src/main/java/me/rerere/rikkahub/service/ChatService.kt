@@ -251,6 +251,13 @@ class ChatService(
         }
     }
 
+    // 必须在 init 之前声明：Kotlin 按文本顺序初始化属性与 init 块，
+    // init 里调用 debugNotify/register，声明在类底部时 init 执行到
+    // 这里字段还是 null，synchronized(null) 直接 NPE，ChatService
+    // 构造失败连带 ChatVM 创建崩溃（#195 启动崩溃根因）
+    private val debugNotifyLastAt = mutableMapOf<String, Long>()
+    private val silentTriggerMutex = kotlinx.coroutines.sync.Mutex()
+
     init {
         // 添加生命周期观察者。ProcessLifecycleOwner.get().lifecycle.addObserver
         // 强制要求主线程调用。正常情况下 ChatService 由 RikkaHubApp.onCreate 的
@@ -266,6 +273,7 @@ class ChatService(
     }
 
     init {
+      runCatching {
         // 先挂回调再注册监听：反过来中间到达的信号只能排队，
         // 明明有落盘窗口也触发不了回复，要等她打开窗口补触发
         XinchaoInjector.onSignalForChat = { signalText ->
@@ -282,6 +290,7 @@ class ChatService(
         }
         XinchaoInjector.register()
         debugNotify("init: register ok")
+      }.onFailure { Log.e(TAG, "xinchao register failed, chat still usable", it) }
     }
 
     fun cleanup() = runCatching {
@@ -988,7 +997,6 @@ class ChatService(
     // notifyVoiceCallDeclined 另起协程排队等锁，心潮回调和通话触发也都
     // 是另起协程；持锁期间 join 的 session job 是她那轮/主动消息生成，
     // 它们不拿这把锁。
-    private val silentTriggerMutex = kotlinx.coroutines.sync.Mutex()
 
     fun triggerXinchaoReply(conversationId: Uuid, signalText: String) {
         appScope.launch(Dispatchers.IO) {
@@ -1520,7 +1528,6 @@ class ChatService(
         }
     }
 
-        private val debugNotifyLastAt = mutableMapOf<String, Long>()
         // 调试通知保留（她要求不关）：按状态分别 1 秒节流（照通话 dbg
         // 同标题节流），只带状态不带信号/回复原文。全局共用一个节流
         // 会把 callback 后紧跟的 STARTED/STOP 吞掉，反而分不清状态。
