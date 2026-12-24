@@ -83,7 +83,7 @@ class RikkaNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         super.onNotificationPosted(sbn)
         addNotification(sbn)
-        // 只落盘记录（不推送）：她一分钟没回话查岗时他调工具自己查
+        // 落盘记录并通知激进模式实时触发（通话中监听者丢弃，改查岗调工具查）
         try {
             val extras = sbn.notification.extras
             val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()

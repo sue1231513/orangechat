@@ -425,41 +425,6 @@ class GenerationHandler(
                     append(extraSystemPrompt)
                 }
 
-                // 当前通话状态（语音/视频、已通时长）：只进系统层、不落聊天记录，
-                // 让他知道这会儿是在打电话，回复按通话来。没在通话时为空串。
-                append(ActiveCallContext.promptFor(conversationId))
-
-                // 通话灰字条（时长/已拒绝/已取消）明确拼进顶层系统层：
-                // 它在历史里是中间一条 SYSTEM，OpenAI 协议的中转常把非首条
-                // system 丢掉，Claude/Gemini 合并时也受上下文条数截断影响，
-                // 结果就是他看不到刚打过电话。这里从完整历史取最近 3 条带上，
-                // 下面 internalMessages 里再把原条摘掉，避免重复。
-                // 正在通话时不拼旧通话条：条里「已结束禁标签」会和当前
-                // 通话「每句带标签」互相矛盾。只带最近一通，挂断后才拼。
-                if (ActiveCallContext.isInCallFor(conversationId ?: "")) {
-                    emptyList()
-                } else {
-                    messages.mapNotNull { it.voiceCallSummaryContextText() }
-                        .takeLast(1)
-                }
-                    .forEach { summaryText ->
-                        appendLine()
-                        appendLine()
-                        append(summaryText)
-                    }
-
-                // 没在通话但最近打过电话：明确告诉他通话已结束、现在打字
-                // 不要带情绪标签。她挂断后立刻打字时灰字条可能还没落盘，
-                // 只靠上面的通话记录不够，他会以为还在通话、继续带标签。
-                append(
-                    ActiveCallContext.postCallPromptFor(
-                        conversationId = conversationId,
-                        hasRecentVoiceCall = messages.takeLast(40).any {
-                            it.isVoiceCallMessage || it.voiceCallSummaryContextText() != null
-                        },
-                    )
-                )
-
                 // 记忆
                 if (assistant.enableMemory) {
                     appendLine()
@@ -617,6 +582,41 @@ class GenerationHandler(
                     appendLine("Your reply will be automatically split into separate chat bubbles at every line break (\\n) you write, similar to how a person sends several short texts in a row instead of one long message. You are fully in control of this: write a line break whenever you want the previous thought/sentence to appear as its own bubble, and keep things on the same line when they belong together. Do not insert blank lines purely for spacing — every line break becomes a new bubble, so use them intentionally. Exception: line breaks inside fenced code blocks (```) and Markdown tables are preserved as-is and will NOT create new bubbles, since those must stay intact as a single block.")
                 }
  
+                // 当前通话状态（语音/视频、已通时长）：只进系统层、不落聊天记录，
+                // 让他知道这会儿是在打电话，回复按通话来。没在通话时为空串。
+                append(ActiveCallContext.promptFor(conversationId))
+
+                // 通话灰字条（时长/已拒绝/已取消）明确拼进顶层系统层：
+                // 它在历史里是中间一条 SYSTEM，OpenAI 协议的中转常把非首条
+                // system 丢掉，Claude/Gemini 合并时也受上下文条数截断影响，
+                // 结果就是他看不到刚打过电话。这里从完整历史取最近 3 条带上，
+                // 下面 internalMessages 里再把原条摘掉，避免重复。
+                // 正在通话时不拼旧通话条：条里「已结束禁标签」会和当前
+                // 通话「每句带标签」互相矛盾。只带最近一通，挂断后才拼。
+                if (ActiveCallContext.isInCallFor(conversationId ?: "")) {
+                    emptyList()
+                } else {
+                    messages.mapNotNull { it.voiceCallSummaryContextText() }
+                        .takeLast(1)
+                }
+                    .forEach { summaryText ->
+                        appendLine()
+                        appendLine()
+                        append(summaryText)
+                    }
+
+                // 没在通话但最近打过电话：明确告诉他通话已结束、现在打字
+                // 不要带情绪标签。她挂断后立刻打字时灰字条可能还没落盘，
+                // 只靠上面的通话记录不够，他会以为还在通话、继续带标签。
+                append(
+                    ActiveCallContext.postCallPromptFor(
+                        conversationId = conversationId,
+                        hasRecentVoiceCall = messages.any {
+                            it.isVoiceCallMessage || it.voiceCallSummaryContextText() != null
+                        },
+                    )
+                )
+
             }
             if (system.isNotBlank()) add(UIMessage.system(prompt = system))
             addAll(

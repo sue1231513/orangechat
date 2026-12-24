@@ -59,9 +59,9 @@ fun SettingProactiveMessagePage(vm: SettingVM = koinInject()) {
             message = stringResource(R.string.risk_proactive_message_message),
             onConfirm = {
                 showProactiveRiskDialog = false
-                val newSetting = settings.proactiveMessageSetting.copy(enabled = true, aggressiveModeEnabled = false)
+                // 主动消息与激进模式独立开关：开主动不关激进
+                val newSetting = settings.proactiveMessageSetting.copy(enabled = true)
                 vm.updateSettings(settings.copy(proactiveMessageSetting = newSetting))
-                me.rerere.rikkahub.data.service.DeviceEventAiTriggerService.stop(context)
                 ProactiveMessageService.triggerNow(context, newSetting)
             },
             onDismiss = { showProactiveRiskDialog = false }
@@ -74,9 +74,9 @@ fun SettingProactiveMessagePage(vm: SettingVM = koinInject()) {
             message = stringResource(R.string.risk_proactive_message_message),
             onConfirm = {
                 showAggressiveRiskDialog = false
-                val newSetting = settings.proactiveMessageSetting.copy(aggressiveModeEnabled = true, enabled = false)
+                // 激进模式与主动消息独立开关：开激进不关主动、不取消定时
+                val newSetting = settings.proactiveMessageSetting.copy(aggressiveModeEnabled = true)
                 vm.updateSettings(settings.copy(proactiveMessageSetting = newSetting))
-                ProactiveMessageService.cancel(context)
                 try {
                     val intent = android.content.Intent(context, me.rerere.rikkahub.data.service.DeviceEventAiTriggerService::class.java)
                     context.startForegroundService(intent)
@@ -249,25 +249,36 @@ fun SettingProactiveMessagePage(vm: SettingVM = koinInject()) {
                     )
                 }
             }
-            // 激进模式开关（与主动消息互斥）
+            // 激进模式开关（与主动消息独立，互不误关）
             item {
                 CardGroup {
                     item(
                         headlineContent = { Text("激进模式") },
                         supportingContent = {
-                            Text("消息动向已取消推送，激进模式不再触发 AI。\n\n现在改成：他回复后你一分钟没回话，自动触发他调用实时查询工具查岗，看你在干什么再找你。")
+                            Text("开启后，手机动向（切换应用、聊天打字、通知、开关屏）实时触发他思考，注入只带简化动向，细节他自己调工具查。打电话期间不推、不打断，改成你一分钟没回话时他查岗。与主动消息是两个独立开关。")
                         },
                         trailingContent = {
-                            // 动向推送已取消：开关不可再开，查岗是自动触发的
                             Switch(
-                                checked = false,
-                                enabled = false,
-                                onCheckedChange = {},
+                                checked = settings.proactiveMessageSetting.aggressiveModeEnabled,
+                                onCheckedChange = { enabled ->
+                                    if (enabled) {
+                                        showAggressiveRiskDialog = true
+                                    } else {
+                                        val newSetting = settings.proactiveMessageSetting.copy(
+                                            aggressiveModeEnabled = false
+                                        )
+                                        vm.updateSettings(
+                                            settings.copy(proactiveMessageSetting = newSetting)
+                                        )
+                                        me.rerere.rikkahub.data.service
+                                            .DeviceEventAiTriggerService.stop(context)
+                                    }
+                                }
                             )
                         }
                     )
                     // 最小间隔设置（仅当激进模式开启时显示）
-                    if (false) {
+                    if (settings.proactiveMessageSetting.aggressiveModeEnabled) {
                         item(
                             headlineContent = { Text("激进模式最小间隔 (秒)") },
                             supportingContent = {

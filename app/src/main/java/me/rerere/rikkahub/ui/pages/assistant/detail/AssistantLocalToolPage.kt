@@ -125,7 +125,7 @@ private fun AssistantLocalToolContent(
             )
             item(
                 headlineContent = { Text("实时查询") },
-                supportingContent = { Text("消息动向不再推送。打开后他平时也能自己查你手机上的记录；你一分钟没回话时会自动触发他调用这个工具查岗。需在系统设置里开启橘瓣无障碍与通知使用权") },
+                supportingContent = { Text("打开后他平时也能自己查你手机上的记录。激进模式开着时动向实时触发他思考、细节他调这个工具查；打电话期间不推，你一分钟没回话时他查岗调这个工具。需在系统设置里开启橘瓣无障碍与通知使用权") },
                 trailingContent = {
                     Switch(
                         checked = assistant.localTools.contains(LocalToolOption.RealtimeQuery),

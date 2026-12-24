@@ -15,7 +15,27 @@ class RealtimeInjectionTest {
     ) = RealtimeInjection.Record(atMs, category, app, title, text)
 
     @Test
-    fun `动向取消推送只保留查岗查询格式`() {
+    fun `激进注入只带简化动向不带原文`() {
+        val summary = RealtimeInjection.movementSummary(
+            listOf(
+                record(1L, RealtimeInjection.Category.APP_SWITCH, text = "打开了微信"),
+                record(2L, RealtimeInjection.Category.CHAT, text = "她打字：秘密原文不要带"),
+                record(3L, RealtimeInjection.Category.CHAT, text = "对方回了秘密"),
+                record(4L, RealtimeInjection.Category.NOTIFICATION, text = "通知正文不要带"),
+                record(5L, RealtimeInjection.Category.BACKEND, app = "心潮", title = "", text = "心潮信号"),
+            )
+        )
+        assertTrue(summary.contains("微信"))
+        assertTrue(summary.contains("聊天"))
+        assertTrue(summary.contains("通知"))
+        assertTrue(!summary.contains("秘密"))
+        assertTrue(!summary.contains("通知正文"))
+        assertTrue(!summary.contains("心潮"))
+        assertTrue(summary.length <= 120)
+    }
+
+    @Test
+    fun `查岗查询格式按小类分组`() {
         // 记录只落盘，他一分钟没等到回话查岗时调 realtime_query 才看得到；
         // 查询结果按小类分组、带软件和窗口备注
         val body = RealtimeInjection.format(

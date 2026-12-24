@@ -199,9 +199,15 @@ fun ChatMessage(
         }
         ProvideTextStyle(textStyle) {
             MessagePartsBlock(
+                // 显示硬剥：接通首句进聊天框剥标签；非通话 assistant
+                // 消息也剥（挂断后已落盘带标签的旧回复不再显示出来）。
+                // 通话隐藏原文不在聊天框显示，不受影响；她的话不剥。
                 stripCallTags = message.annotations.any {
                     it is UIMessageAnnotation.VoiceCall && it.showInChat
-                },
+                } || (message.role == MessageRole.ASSISTANT &&
+                    message.annotations.none {
+                        it is UIMessageAnnotation.VoiceCall
+                    }),
                 assistant = assistant,
                 role = message.role,
                 parts = message.parts,

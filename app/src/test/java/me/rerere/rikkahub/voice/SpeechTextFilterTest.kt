@@ -125,6 +125,11 @@ class SpeechTextFilterTest {
         // 普通英文方括号和链接文字不动
         assertEquals("看 [note] 和 [这里](https://example.com)", stripEmotionTags("看 [note] 和 [这里](https://example.com)"))
         assertEquals("没有标签", stripEmotionTags("没有标签"))
+        // 变体与组合标签也要剥（#192 白名单漏剥）
+        assertEquals("宝宝", stripEmotionTags("[whispering]宝宝").trim())
+        assertEquals("嗯", stripEmotionTags("[softly, smiling]嗯").trim())
+        assertEquals("好", stripEmotionTags("[happy and excited]好").trim())
+        assertEquals("来", stripEmotionTags("[gently][warmly]来").trim())
     }
 
     @Test

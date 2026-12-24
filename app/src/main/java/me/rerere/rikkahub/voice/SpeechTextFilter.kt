@@ -36,6 +36,7 @@ private val VOICE_CALL_MARKER_REGEX = Regex(
 )
 
 private val EMOTION_TAG_REGEX = Regex(
+    // 白名单标签可组合出现，如 [softly, smiling] / [happy and excited]
     "\\[\\s*(?:" + listOf(
         // 基础情绪
         "happy", "happily", "excited", "softly", "whispers", "whisper", "angry",
@@ -51,7 +52,23 @@ private val EMOTION_TAG_REGEX = Regex(
         "slowly", "beginning to speak", "interrupting",
         // 旧简版清单里出现过的
         "affectionate", "surprised", "embarrassed", "sleepy",
-    ).joinToString("|") { Regex.escape(it) } + ")\\s*\\] ?",
+        // 模型爱写的变体（#192 白名单没覆盖，挂断后漏剥的根源之一）
+        "whispering", "soft", "gentle", "gently", "warmly", "tenderly",
+        "lovingly", "affectionately", "fondly", "sweetly", "shyly",
+        "smiling", "smile", "chuckling", "chuckle", "laughing",
+        "sighing", "breathing", "breathes", "relieved", "relief",
+        "excitedly", "sadly", "angrily", "nervously", "calmly",
+        "teasingly", "seriously", "curiously", "worriedly", "tiredly",
+        "sleepily", "yawning", "gasping", "gulping", "exhaling",
+        "inhaling", "clearing throat", "hesitating", "stammering",
+        "pausing", "paused", "drawn-out", "slow", "rushedly",
+        "annoyedly", "frustratedly", "upsetly", "resigned",
+    ).joinToString("|") { Regex.escape(it) } +
+        ")(?:\\s*(?:,|and)\\s*(?:" + listOf(
+            "happy", "softly", "whispers", "whispering", "smiling",
+            "laughs", "laughs softly", "sighs", "pauses", "calm",
+            "excited", "teasing", "playfully", "gently", "warmly",
+        ).joinToString("|") { Regex.escape(it) } + "))*\\s*\\] ?",
     RegexOption.IGNORE_CASE,
 )
 

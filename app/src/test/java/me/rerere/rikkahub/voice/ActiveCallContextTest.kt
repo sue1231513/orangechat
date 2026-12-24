@@ -174,6 +174,44 @@ class ActiveCallContextTest {
     }
 
     @Test
+    fun postCallTagBanNeverExpiresAndOverridesOldRule() {
+        // 半小时前挂的：谁挂的不再说「刚刚」，但禁标签每轮都在
+        ActiveCallContext.recordEnded(
+            conversationId = "conv-1",
+            summaryText = "语音通话 03:24",
+            endedBy = "user",
+            answered = true,
+            endedAtMs = System.currentTimeMillis() - 2 * 60 * 60_000L,
+        )
+        val prompt = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = false)
+        assertTrue(prompt.contains("语音/视频通话已结束，请用文字回复，禁止再携带情绪标签"))
+        assertTrue(prompt.contains("旧规则已经失效"))
+        assertTrue(prompt.contains("这条覆盖它"))
+        assertTrue(!prompt.contains("刚刚挂断"))
+    }
+
+    @Test
+    fun newCallRestoresTagRuleAndClearsPostCallBan() {
+        ActiveCallContext.recordEnded(
+            conversationId = "conv-1",
+            summaryText = "语音通话 01:00",
+            endedBy = "assistant",
+            answered = true,
+        )
+        assertTrue(
+            ActiveCallContext.postCallPromptFor("conv-1", false)
+                .contains("禁止再携带情绪标签")
+        )
+        // 新通话接通：结束提醒消失，每句带标签规则恢复
+        ActiveCallContext.answered("conv-1", "call-2", video = false, incoming = true, answeredAtMs = 0L)
+        assertEquals("", ActiveCallContext.postCallPromptFor("conv-1", true))
+        assertTrue(
+            ActiveCallContext.promptFor("conv-1", nowMs = 60_000L)
+                .contains("每一句话都一定要带英文情绪标签")
+        )
+    }
+
+    @Test
     fun assistantRingingHangUpPromptsSayWhoHungUp() {
         // 他打来、她没接前他自己取消
         ActiveCallContext.recordEnded(

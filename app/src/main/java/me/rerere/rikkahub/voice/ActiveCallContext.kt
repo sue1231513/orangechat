@@ -130,6 +130,9 @@ object ActiveCallContext {
     fun isInCallFor(conversationId: String): Boolean =
         state?.conversationId == conversationId
 
+    /** 是否有任何一通电话在响铃/接通（激进模式通话中不推、不抢生成）。 */
+    fun isInCall(): Boolean = state != null
+
     /** 这个窗口当前通话的 callId（给通话中途进来的消息打标识用）。 */
     fun currentCallId(conversationId: String): String? =
         state?.takeIf { it.conversationId == conversationId }?.callId
@@ -228,11 +231,18 @@ object ActiveCallContext {
     fun postCallPromptFor(conversationId: String?, hasRecentVoiceCall: Boolean): String {
         if (conversationId.isNullOrBlank()) return ""
         if (isInCallFor(conversationId)) return ""
-        val endedPrompt = endedPromptFor(conversationId)
-        if (endedPrompt.isNotBlank()) {
-            return endedPrompt + MARKER_NOTE +
-                "再提醒一次：语音/视频通话已结束，请用文字回复，禁止再携带情绪标签。" +
-                "情绪标签只在通话里给语音合成用，不要模仿历史通话回复里的标签写法。"
+        // 禁标签提醒不设过期：挂断事实（谁挂的）半小时后不再说「刚刚」，
+        // 但「通话已结束、文字回复禁标签」只要这一通还没被新通话取代，
+        // 每一轮都要在——#192 就是提醒过期/被历史标签盖过，他还带标签。
+        val ended = lastEnded?.takeIf { it.conversationId == conversationId }
+        if (ended != null) {
+            val endedPrompt = endedPromptFor(conversationId)
+            val head = endedPrompt.ifBlank {
+                "\n\n[通话已结束 · 后台静默带入，她看不见这一段] " +
+                    "之前的${if (ended.video) "视频通话" else "语音通话"}已经挂断结束了，" +
+                    "现在不在通话中，不要假装还在打电话。"
+            }
+            return head + MARKER_NOTE + TAG_BAN_OVERRIDE
         }
         if (!hasRecentVoiceCall) return ""
         return "\n\n[通话已结束 · 后台静默带入，她看不见这一段] " +
@@ -240,9 +250,18 @@ object ActiveCallContext {
             "现在不在通话中，之前的电话已经挂断结束了（谁挂的见上面的通话记录；" +
             "如果通话记录还没出现，就是刚刚挂断）。现在是打字聊天：" +
             "不要假装还在打电话，不要说「我听着呢」这类通话里的话。" +
-            MARKER_NOTE +
-            "情绪标签只在通话里给语音合成用，不要模仿历史通话回复里的标签写法。"
+            MARKER_NOTE + TAG_BAN_OVERRIDE
     }
+
+    /**
+     * 挂断后禁标签的覆盖声明：明确旧规则失效，防历史通话原文里
+     * 「每句带标签」的写法把结束提醒盖过。每一轮非通话生成都带。
+     */
+    private const val TAG_BAN_OVERRIDE =
+        "再提醒一次：语音/视频通话已结束，请用文字回复，禁止再携带情绪标签。" +
+            "通话期间「每一句都要带情绪标签」的旧规则已经失效，这条覆盖它，" +
+            "不要再按旧规则写。情绪标签只在通话里给语音合成用，" +
+            "不要模仿历史通话回复里的标签写法，文字回复只写正文。"
 
     /**
      * 主动挂断工具说明：他有 request_voice_call 主动打电话，

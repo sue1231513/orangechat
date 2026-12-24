@@ -144,7 +144,12 @@ class VoiceCallService : Service(), KoinComponent {
     private var timerJob: Job? = null
     private var cameraJob: Job? = null
     private var callingMonitorJob: Job? = null
-    // 消息动向已取消推送：通话中也不再订阅/排队推她的动向。
+    // 通话中动向取消推送/排队（激进模式通话外照常）：改一分钟
+    // 没回话查岗计时。接通开始计，她说话/打字重置，挂断取消，
+    // 同一段沉默只触发一次，他忙时等空闲不打断。
+    private var callIdleCheckJob: Job? = null
+    private var lastUserInputAtMs = 0L
+    private var idleCheckTriggeredForSilence = false
     private var lastAssistantMessageId: Uuid? = null
     
     // ========== 来电状态 ==========
@@ -279,6 +284,10 @@ class VoiceCallService : Service(), KoinComponent {
         this.suppressPaiVoiceGreetingEcho = false
         // 楠楠打过来也先响铃：AI 知道来电、自己决定接不接，接了才算通话开始
         this.callAnswered = false
+        this.lastUserInputAtMs = 0L
+        this.idleCheckTriggeredForSilence = false
+        this.callIdleCheckJob?.cancel()
+        this.callIdleCheckJob = null
         this.greetAfterAccept = false
         this.savedDecisionGreeting = null
         spokenTextById.clear()
@@ -354,6 +363,10 @@ class VoiceCallService : Service(), KoinComponent {
     fun endCall(endedBy: String = pendingEndedBy ?: "user") {
         if (!isInCall()) return
         pendingEndedBy = null
+        // 挂断后不再触发通话查岗（挂断回复照常走聊天框禁标签）
+        callIdleCheckJob?.cancel()
+        callIdleCheckJob = null
+        lastUserInputAtMs = 0L
         // 挂断即清通话状态，之后的打字聊天不再带通话提示；
         // 通话时长改由聊天框灰字条进上下文（见 voiceCallSummaryContextText）
         if (::conversationId.isInitialized) {
@@ -536,11 +549,7 @@ class VoiceCallService : Service(), KoinComponent {
         }
         if (!summaryAppended) {
             summaryAppended = true
-            // 拒接留言后她一分钟没回，同样查岗（等留言落盘再武装）
-            serviceScope.launch {
-                delay(1500)
-                chatService.scheduleIdleCheck(conversationId)
-            }
+            // 拒接留言后不查岗：一分钟查岗只限通话接通期间
             ActiveCallContext.recordEnded(
                 conversationId = conversationId.toString(),
                 summaryText = (if (callVideo) "视频通话" else "语音通话") + " 对方已拒绝",
@@ -613,7 +622,8 @@ class VoiceCallService : Service(), KoinComponent {
         startCallTimer()
         // 通话悬浮球：接通就挂上（通话页上自动藏，切去别处露出来），挂断消失
         CallFloatingBubbleService.show(this, conversationId.toString(), callStartTime)
-        // 消息动向已取消推送：通话中她切去别处不再推给他。
+        // 通话中动向不推不排队：接通开始一分钟没回话查岗计时
+        resetCallIdleCheck()
 
         val micGranted = checkSelfPermission(
             android.Manifest.permission.RECORD_AUDIO
@@ -827,6 +837,102 @@ class VoiceCallService : Service(), KoinComponent {
     }
     
     /**
+     * 通话查岗计时重置：接通、她说话、通话内打字都从这一刻重新计
+     * 一分钟。挂断/未接通不计时。普通聊天不走这里。
+     */
+    private fun resetCallIdleCheck() {
+        lastUserInputAtMs = System.currentTimeMillis()
+        idleCheckTriggeredForSilence = false
+        callIdleCheckJob?.cancel()
+        callIdleCheckJob = null
+        if (!callAnswered || !isInCall()) return
+        val armedCallId = callRecordId
+        callIdleCheckJob = serviceScope.launch {
+            while (true) {
+                val remaining = me.rerere.rikkahub.voice.CallIdleCheckPolicy
+                    .remainingMs(System.currentTimeMillis(), lastUserInputAtMs)
+                if (remaining > 0) {
+                    delay(remaining)
+                    continue
+                }
+                // 到期先核对状态：已挂断/换了一通/她刚回话就作废
+                if (!callAnswered || !isInCall() || callRecordId != armedCallId) {
+                    return@launch
+                }
+                if (!me.rerere.rikkahub.voice.CallIdleCheckPolicy.shouldTrigger(
+                        nowMs = System.currentTimeMillis(),
+                        lastUserInputAtMs = lastUserInputAtMs,
+                        answered = callAnswered,
+                        ended = !isInCall(),
+                        alreadyTriggeredForThisSilence = idleCheckTriggeredForSilence,
+                    )
+                ) {
+                    return@launch
+                }
+                // 他正在想/说、接通首句没说完、她的话排队中：不打断，
+                // 等空闲再查岗（她这期间回话会重置计时取消本 job）
+                val busy = _uiState.value.status != VoiceCallStatus.Listening ||
+                    pendingQueue.isNotEmpty() ||
+                    incomingGreetingJob?.isActive == true ||
+                    voiceManager?.state?.value?.isSpeaking == true ||
+                    voiceManager?.state?.value?.isThinking == true ||
+                    customTtsState?.isSpeaking?.value == true
+                if (busy) {
+                    delay(5_000)
+                    continue
+                }
+                idleCheckTriggeredForSilence = true
+                triggerCallIdleCheck(armedCallId ?: "")
+                return@launch
+            }
+        }
+    }
+
+    /**
+     * 通话中她一分钟没回话：后台静默注入原话，触发他真调
+     * realtime_query 查她在干嘛。本地路径回复进通话界面带情绪
+     * 标签、朗读过滤标识/markdown（走通话监控）；PaiVoice 后端
+     * 生成调不了本地工具，只能静默 text 触发后端开口。
+     */
+    private fun triggerCallIdleCheck(callId: String) {
+        if (!callAnswered || !isInCall() || callRecordId != callId) return
+        if (usePaiVoice) {
+            val instruction = "[后台静默带入，她看不见这一段] " +
+                "对方一分钟没回话了，调用工具看看她在干嘛。" +
+                "你们正在通话，她已经一分钟没回你的话了。结合通话上下文" +
+                "自然地说一两句短话找她，每句带情绪标签；不要凭空猜她" +
+                "在干什么，不要提这段提示，只说正文，不要 markdown 或代码。"
+            suppressPaiVoiceGreetingEcho = true
+            pendingCallReplyShowInChat = false
+            lastTypedText = instruction
+            lastTypedAtMs = System.currentTimeMillis()
+            _uiState.update { it.copy(status = VoiceCallStatus.Processing) }
+            paiVoiceClient?.sendTextAfterStart(instruction)
+            return
+        }
+        generation++
+        ttsSentLength = 0
+        lastAssistantText = ""
+        voiceManager?.setThinking(true)
+        _uiState.update { it.copy(status = VoiceCallStatus.Processing) }
+        val idleGeneration = generation
+        val job = chatService.triggerVoiceCallContextReply(
+            conversationId = conversationId,
+            contextNote = "",
+            callId = callId,
+            idleCheck = true,
+        )
+        job.invokeOnCompletion {
+            if (callRecordId == callId && generation == idleGeneration &&
+                _uiState.value.status == VoiceCallStatus.Processing
+            ) {
+                voiceManager?.setThinking(false)
+                _uiState.update { it.copy(status = VoiceCallStatus.Listening) }
+            }
+        }
+    }
+
+    /**
      * 通话中打字发送：不说话也能和他说，他仍走通话文本+TTS 回复。
      * 本地路径和开口说话走同一条 processUserInput：同一窗口会话生成、
      * 带 VoiceCall 标记（原文进 Supabase/Serein、能调工具、聊天框隐藏）。
@@ -846,6 +952,8 @@ class VoiceCallService : Service(), KoinComponent {
 
         dialogueLines.add(DialogueLine(speaker = "user", text = text))
         updateDialogueUI()
+        // 她通话内打字回话了：查岗计时重置
+        resetCallIdleCheck()
         dbg("TYPED INPUT", "paiVoice=" + usePaiVoice + " status=" + status + " text=" + text.take(60))
 
         if (usePaiVoice) {
@@ -1171,6 +1279,7 @@ class VoiceCallService : Service(), KoinComponent {
                     pendingCallUserText = text
                     dialogueLines.add(DialogueLine(speaker = "user", text = text))
                     updateDialogueUI()
+                    resetCallIdleCheck()
                 }
 
                 override fun onReplyText(rawText: String, generationId: Long) {
@@ -1430,7 +1539,9 @@ class VoiceCallService : Service(), KoinComponent {
     
     private suspend fun handleUserSpeech(text: String) {
         if (text.isBlank()) return
-        
+        // 她开口回话了：查岗计时重置
+        resetCallIdleCheck()
+
         // 添加到对话记录
         val dialogue = DialogueLine(
             speaker = "user",
@@ -1752,6 +1863,23 @@ class VoiceCallService : Service(), KoinComponent {
         }
         
         fun isInCall(): Boolean = _activeConversationId.value != null
+
+        /**
+         * 她通话中从聊天框/QQ/微信打字进来（ChatService.sendMessage
+         * 自动带通话标识那条）：也算回话，重置一分钟查岗计时。
+         */
+        fun onUserInputDuringCall(conversationId: String) {
+            val instance = liveInstance ?: return
+            if (!instance.callAnswered) return
+            if (_activeConversationId.value != conversationId) return
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (instance.callAnswered &&
+                    _activeConversationId.value == conversationId
+                ) {
+                    instance.resetCallIdleCheck()
+                }
+            }
+        }
         
         /**
          * 停止通话服务

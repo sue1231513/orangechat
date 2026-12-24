@@ -42,9 +42,16 @@ import org.koin.core.context.GlobalContext
 private const val TAG = "DeviceEventAiTrigger"
 
 /**
- * 激进模式（已取消）：消息动向不再推送，设备事件不再触发 AI。
- * 改成她一分钟没回话时自动触发他调 realtime_query 查岗（见 ChatService）。
- * 本服务保留类与入口做兼容，启动即停，不再监听/轮询/触发。
+ * 激进模式常驻前台服务（楠楠 2026-12-24 纠正：动向取消只限打电话期间，
+ * 激进模式恢复）：
+ * - 监听亮屏/锁屏、轮询应用切换/回桌面，并接收实时记录
+ *   （软件开关/聊天打字/系统通知，见 RealtimeInjection 监听者）；
+ * - 动向实时触发他思考：防抖收集 + 最小间隔限流，注入只带简化
+ *   动向流程（一句话量级，不带原文），细节他自己调 realtime_query；
+ * - 打电话期间（响铃或接通）动向直接丢弃、不排队、不抢通话生成，
+ *   通话结束后新的动向恢复正常触发；通话内改一分钟没回话查岗
+ *   （见 VoiceCallService）。
+ * - AI 思考复用 ProactiveMessageTriggerService，连当前窗口上下文。
  */
 class DeviceEventAiTriggerService : Service() {
 
@@ -55,9 +62,27 @@ class DeviceEventAiTriggerService : Service() {
         private const val DEFAULT_DEBOUNCE_DELAY_MS = 30_000L
 
         fun startIfEnabled(context: Context) {
-            // 消息动向已取消推送：激进模式不再启动
-            Log.d(TAG, "startIfEnabled: movement push cancelled, skip")
-            stop(context)
+            try {
+                CoroutineScope(Dispatchers.IO).launch {
+                    val settingsStore = GlobalContext.get().get<SettingsStore>()
+                    val settings = settingsStore.settingsFlowRaw.first()
+                    // 激进模式独立开关：不依赖、也不误关主动消息
+                    if (settings.proactiveMessageSetting.aggressiveModeEnabled) {
+                        try {
+                            context.startForegroundService(
+                                Intent(context, DeviceEventAiTriggerService::class.java)
+                            )
+                            Log.d(TAG, "startIfEnabled: started foreground service")
+                        } catch (e: Exception) {
+                            Log.e(TAG, "startIfEnabled: startForegroundService failed", e)
+                        }
+                    } else {
+                        Log.d(TAG, "startIfEnabled: aggressive mode off, skip")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "startIfEnabled: failed", e)
+            }
         }
 
         fun stop(context: Context) {
@@ -79,6 +104,9 @@ class DeviceEventAiTriggerService : Service() {
 
     // 事件收集缓冲区（防抖期间累积）
     private val eventBuffer = mutableListOf<DeviceEvent>()
+    // 实时记录缓冲区（软件开关/聊天打字/通知）：触发时只拼简化动向，
+    // 原文不进注入，细节他自己调 realtime_query 查
+    private val recordBuffer = mutableListOf<me.rerere.rikkahub.realtime.RealtimeInjection.Record>()
     private val eventBufferMutex = Mutex()
 
     // 上次轮询时记录的前台包名，用于检测切换
@@ -99,9 +127,18 @@ class DeviceEventAiTriggerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        // 动向推送已取消：不注册广播、不轮询，onStartCommand 里直接停
-        if (true) return
         try {
+            // 实时记录（聊天/打字/通知/软件开关）也实时触发激进思考；
+            // 通话中直接丢弃不排队，免得挂断后旧动向迟到触发
+            me.rerere.rikkahub.realtime.RealtimeInjection.setRecordListener { record ->
+                if (me.rerere.rikkahub.voice.ActiveCallContext.isInCall()) {
+                    return@setRecordListener
+                }
+                serviceScope.launch {
+                    addRecord(record)
+                    scheduleDebounce(getDebounceDelayMs())
+                }
+            }
             // 注册亮屏/锁屏广播
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
@@ -143,12 +180,12 @@ class DeviceEventAiTriggerService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "onStartCommand: startForeground failed", e)
         }
-        stopSelf()
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        me.rerere.rikkahub.realtime.RealtimeInjection.setRecordListener(null)
         try {
             screenReceiver?.let {
                 runCatching { unregisterReceiver(it) }
@@ -235,8 +272,9 @@ class DeviceEventAiTriggerService : Service() {
     }
 
     private suspend fun addEvent(event: DeviceEvent) {
+        // 打电话期间动向不推不排队：直接丢弃，不打断通话
+        if (me.rerere.rikkahub.voice.ActiveCallContext.isInCall()) return
         eventBufferMutex.withLock {
-            // 动向队列：连续相同的动向只排一条，队列精简最多 12 条
             val last = eventBuffer.lastOrNull()
             if (last == null || last.type != event.type ||
                 last.packageName != event.packageName
@@ -246,6 +284,17 @@ class DeviceEventAiTriggerService : Service() {
             }
         }
         Log.d(TAG, "Event added: ${event.type} ${event.appName}")
+    }
+
+    private suspend fun addRecord(
+        record: me.rerere.rikkahub.realtime.RealtimeInjection.Record
+    ) {
+        if (me.rerere.rikkahub.voice.ActiveCallContext.isInCall()) return
+        eventBufferMutex.withLock {
+            recordBuffer.add(record)
+            // 只留最近的变化拼简化流程，旧的靠 realtime_query 查
+            while (recordBuffer.size > 30) recordBuffer.removeAt(0)
+        }
     }
 
     /**
@@ -278,10 +327,16 @@ class DeviceEventAiTriggerService : Service() {
     }
 
     private suspend fun triggerAiThinking() {
-        // 消息动向已取消推送：设备事件永不触发 AI
-        eventBufferMutex.withLock { eventBuffer.clear() }
-        return
         try {
+            // 防抖期间开始打电话了：这一批动向作废不排队，
+            // 通话中只走一分钟没回话查岗，不抢通话生成
+            if (me.rerere.rikkahub.voice.ActiveCallContext.isInCall()) {
+                eventBufferMutex.withLock {
+                    eventBuffer.clear()
+                    recordBuffer.clear()
+                }
+                return
+            }
             val settingsStore = GlobalContext.get().get<SettingsStore>()
             val settings = settingsStore.settingsFlowRaw.first()
             val proactiveSetting = settings.proactiveMessageSetting
@@ -296,30 +351,35 @@ class DeviceEventAiTriggerService : Service() {
             val minIntervalMs = proactiveSetting.aggressiveMinIntervalSeconds * 1000L
             val now = System.currentTimeMillis()
             if (now - lastAiTriggerTimeMs < minIntervalMs) {
-                // 限流期间动向留在队列里，间隔到了自动再推下一条，
-                // 不等下一次事件、也不一下子全发
+                // 限流防连环触发：这一批先攒着，间隔到了合并成一句
+                // 简化流程再触发，不逐条刷、也不变成定时查岗
                 val remainingMs = minIntervalMs - (now - lastAiTriggerTimeMs)
-                Log.d(TAG, "Rate limited, queue waits ${remainingMs / 1000}s")
+                Log.d(TAG, "Rate limited, waits ${remainingMs / 1000}s")
                 scheduleDebounce(remainingMs.coerceAtLeast(1_000L))
                 return
             }
 
-            // 一次只取队首一条动向，其余留在队列里逐条推
-            val events = eventBufferMutex.withLock {
-                if (eventBuffer.isEmpty()) emptyList()
-                else listOf(eventBuffer.removeAt(0))
+            val (events, records) = eventBufferMutex.withLock {
+                val e = eventBuffer.toList()
+                val r = recordBuffer.toList()
+                eventBuffer.clear()
+                recordBuffer.clear()
+                e to r
             }
 
-            if (events.isEmpty()) {
+            if (events.isEmpty() && records.isEmpty()) {
                 Log.d(TAG, "No events to process")
                 return
             }
 
             lastAiTriggerTimeMs = now
-            Log.d(TAG, "Triggering AI thinking with ${events.size} events")
+            Log.d(TAG, "Triggering AI thinking: ${events.size} events, ${records.size} records")
 
-            // 构建事件上下文
-            val eventContext = buildEventContext(events)
+            // 简化动向流程：一句话量级，不带聊天原文/通知正文；
+            // 实时记录的动向更细（带窗口备注），有它就用它，
+            // 设备事件（亮屏/锁屏/回桌面）作补充
+            val eventContext = buildEventContext(events, records)
+            if (eventContext.isBlank()) return
 
             // 复用 ProactiveMessageTriggerService 的 AI 思考逻辑
             val triggerIntent = Intent(this@DeviceEventAiTriggerService, ProactiveMessageTriggerService::class.java).apply {
@@ -328,24 +388,37 @@ class DeviceEventAiTriggerService : Service() {
             }
             startForegroundService(triggerIntent)
 
-            // 队列里还有动向：间隔到了再推下一条，一条一条来
-            val hasMore = eventBufferMutex.withLock { eventBuffer.isNotEmpty() }
-            if (hasMore) scheduleDebounce(minIntervalMs.coerceAtLeast(1_000L))
-
         } catch (e: Exception) {
             Log.e(TAG, "triggerAiThinking failed", e)
         }
     }
 
-    /** 旧激进模式事件短语（动向推送已取消，不再使用，保留防引用断裂）。 */
-    private fun buildEventContext(events: List<DeviceEvent>): String {
-        val event = events.firstOrNull() ?: return ""
+    /**
+     * 激进注入的简化动向：实时记录拼成一句话流程（不带原文），
+     * 亮屏/锁屏这类记录里没有的设备事件补在前面。整段精简，
+     * 细节由他自己调 realtime_query 查。
+     */
+    private fun buildEventContext(
+        events: List<DeviceEvent>,
+        records: List<me.rerere.rikkahub.realtime.RealtimeInjection.Record>,
+    ): String {
+        val movement = me.rerere.rikkahub.realtime.RealtimeInjection
+            .movementSummary(records)
+        val devicePhrase = events.lastOrNull { it.type == "screen_off" || it.type == "screen_on" }
+            ?.let { if (it.type == "screen_off") "她刚锁屏了。" else "她刚亮屏了。" }
+            .orEmpty()
+        if (movement.isNotBlank()) return (devicePhrase + movement).take(160)
+        val event = events.lastOrNull() ?: return ""
         return when (event.type) {
-            "screen_off" -> "锁屏了"
-            "screen_on" -> "亮屏了"
-            "home" -> "回到了桌面"
+            "screen_off" -> "她刚锁屏了。"
+            "screen_on" -> "她刚亮屏了。"
+            "home" -> "她刚回到了系统桌面。"
             "app_switch" ->
-                if (event.appName.isNotBlank()) "打开了${event.appName.take(24)}" else ""
+                if (event.appName.isNotBlank()) {
+                    "她刚打开了${event.appName.take(24)}。"
+                } else {
+                    ""
+                }
             else -> ""
         }
     }
@@ -373,7 +446,7 @@ class DeviceEventAiTriggerService : Service() {
         return NotificationCompat.Builder(this, DEVICE_EVENT_NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.small_icon)
             .setContentTitle("激进模式运行中")
-            .setContentText("动向推送已取消")
+            .setContentText("手机动向实时触发他思考（打电话期间不推）")
             .setContentIntent(launchPendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
