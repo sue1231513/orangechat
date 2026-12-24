@@ -40,7 +40,6 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.uuid.Uuid
 import me.rerere.rikkahub.voice.ActiveCallContext
 import me.rerere.rikkahub.voice.VoiceCallManager
-import me.rerere.rikkahub.voice.VoiceCallManagerState
 import me.rerere.rikkahub.voice.VisionChain
 import me.rerere.rikkahub.voice.PaiVoiceClient
 import me.rerere.rikkahub.voice.PaiVoiceConfig
@@ -96,6 +95,14 @@ class VoiceCallService : Service(), KoinComponent {
     // 待带入通话上下文的画面观察/陪伴事件（Eli 忙时先攒着，空闲再触发）
     private var pendingVisionNote: String? = null
     private var lastVisionTriggerAtMs = 0L
+    private var visionReplyJob: Job? = null
+    // PaiVoice 服务端模式/本地播放分开记：句间 playing=false 不能把
+    // thinking/speaking 误判成聆听，画面/查岗静默 text 会打断后端生成
+    @Volatile private var paiVoiceServerMode = ""
+    @Volatile private var paiVoicePlaying = false
+    @Volatile private var lastPreviewFrameDbgAtMs = 0L
+    @Volatile private var previewFrameCount = 0L
+    private var lastVisionNoFrameDbgAtMs = 0L
     
     // ========== 对话管理 ==========
     private lateinit var conversationId: Uuid
@@ -123,12 +130,15 @@ class VoiceCallService : Service(), KoinComponent {
     // 这条触发语不显示、不写回窗口，只留他的回复字幕。
     private var suppressPaiVoiceGreetingEcho = false
     private var callAnswered = false
-    // 她打来、决策轮他只调了接听工具没说话：接通后补触发他先开口
+    // 她打来、决策轮结束（接听/超时默认接听）：接通后触发他先开口
     private var greetAfterAccept = false
-    // PaiVoice：决策轮问候已落盘+上字幕，后端复述朗读时不重复写回
-    private var savedDecisionGreeting: String? = null
+    // 响铃决策句原文：接通首句提示里明说不要重复这句。
+    // 决策句落盘是异步的，接通首句生成读历史时可能还没落进去，
+    // 只靠历史防重复会漏，所以原文随触发一起带过去。
+    private var lastRingingDecisionText = ""
     // 通话监控已朗读进度（按消息 id）：问候后紧跟别的话也不漏念
     private val spokenTextById = mutableMapOf<Uuid, String>()
+    private var lastDialogueAssistantMessageId: Uuid? = null
     private var summaryAppended = false
     private var answerDecisionJob: Job? = null
     private var disconnectEnded = false
@@ -163,14 +173,30 @@ class VoiceCallService : Service(), KoinComponent {
         fun getService(): VoiceCallService = this@VoiceCallService
     }
     
-    private var dbgId = 9700
+    private val dbgId = java.util.concurrent.atomic.AtomicInteger(9700)
+    private val dbgLastAt = mutableMapOf<String, Long>()
+    @Volatile private var dbgChannelReady = false
+    @Volatile private var lastPaiLevelAt = 0L
     private fun dbg(title: String, msg: String) {
+        // 调试通知节流 1 秒：流式 chunk 每块都发系统通知会抢主线程，
+        // 是通话说几句后开始卡的来源之一。调试通知保留，只降频。
+        // 节流键带消息类别（数字归一）：同为 VISION 的 config/describe
+        // start/ok/failed 不能互相挤掉，同类流式消息照样被节流。
+        val key = title + "|" + msg.take(32).replace(Regex("[0-9]+"), "#")
+        val nowMs = System.currentTimeMillis()
+        synchronized(dbgLastAt) {
+            if (nowMs - (dbgLastAt[key] ?: 0L) < 1000L) return
+            dbgLastAt[key] = nowMs
+        }
         try {
             val nm = getSystemService(android.app.NotificationManager::class.java)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                !dbgChannelReady
+            ) {
                 nm.createNotificationChannel(android.app.NotificationChannel("vcs_debug", "VCS Debug", android.app.NotificationManager.IMPORTANCE_HIGH))
+                dbgChannelReady = true
             }
-            nm.notify(dbgId++, NotificationCompat.Builder(this, "vcs_debug")
+            nm.notify(dbgId.getAndIncrement(), NotificationCompat.Builder(this, "vcs_debug")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(title).setContentText(msg)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(msg))
@@ -289,8 +315,15 @@ class VoiceCallService : Service(), KoinComponent {
         this.callIdleCheckJob?.cancel()
         this.callIdleCheckJob = null
         this.greetAfterAccept = false
-        this.savedDecisionGreeting = null
+        this.lastRingingDecisionText = ""
         spokenTextById.clear()
+        this.lastDialogueAssistantMessageId = null
+        this.pendingVisionNote = null
+        this.lastVisionTriggerAtMs = 0L
+        this.visionReplyJob?.cancel()
+        this.visionReplyJob = null
+        this.paiVoiceServerMode = ""
+        this.paiVoicePlaying = false
         this.isMuted = false
         this.summaryAppended = false
         this.disconnectEnded = false
@@ -317,8 +350,13 @@ class VoiceCallService : Service(), KoinComponent {
         }
         
         if (this.usePaiVoice) {
-            // PaiVoice：ASR/回复/TTS/视觉都在服务端，本地只推 PCM 和帧
-            _uiState.update { it.copy(visionConfigured = true) }
+            // PaiVoice 后端视觉只认服务器环境变量，设置页配的视觉模型不会发给它，
+            // 之前这里写死 visionConfigured=true、本地链根本不建：她配了也看不到。
+            // 现在本地 VisionChain 照常跑（读设置页配置），描述再静默带给后端；
+            // visionConfigured 按本地链真实状态显示。
+            if (videoMode != VideoMode.Off) {
+                initVisionChain()
+            }
             initPaiVoiceClient()
         } else {
             // 初始化语音管理器
@@ -381,6 +419,8 @@ class VoiceCallService : Service(), KoinComponent {
         }
         incomingGreetingJob?.cancel()
         incomingGreetingJob = null
+        visionReplyJob?.cancel()
+        visionReplyJob = null
         suppressPaiVoiceGreetingEcho = false
 
         // 先把这一通的结束事实全部捕获，再清状态：
@@ -466,11 +506,17 @@ class VoiceCallService : Service(), KoinComponent {
         latestPreviewFrame = null
         latestPreviewFrameAtMs = 0L
         pendingVisionNote = null
-        
+        previewFrameCount = 0L
+        lastPreviewFrameDbgAtMs = 0L
+
         // 清理状态
         _activeConversationId.value = null
         pendingQueue.clear()
         dialogueLines.clear()
+        spokenTextById.clear()
+        lastDialogueAssistantMessageId = null
+        paiVoiceServerMode = ""
+        paiVoicePlaying = false
         
         _uiState.value = VoiceCallUiState()
         
@@ -493,11 +539,13 @@ class VoiceCallService : Service(), KoinComponent {
             if (callRecordId != decisionCallId || conversationId != decisionConversationId) return@launch
             if (_uiState.value.status != VoiceCallStatus.Calling) return@launch
             if (decision == null || decision.accept) {
-                // 他先说的那句存回同一窗口（VoiceCall 标记、原文进记忆），
-                // 接通后通话监控显示字幕并朗读，聊天框里也留这一句。
+                // 响铃决策句只进聊天框（ringingDecision 标记、原文进记忆），
+                // 不进通话界面字幕、不朗读、不带情绪标签（决策轮已硬剥）。
+                // 接通后另触发一轮让他先开口（带标签、通话界面显示），
+                // 不拿决策句当通话首句——那正是接通首句没标签的根源。
                 val greeting = decision?.message.orEmpty()
-                // 只调了接听工具没说话：接通后补一轮让他先开口，别接通了没声
-                greetAfterAccept = greeting.isBlank()
+                greetAfterAccept = true
+                lastRingingDecisionText = greeting
                 if (greeting.isNotBlank()) {
                     chatService.appendVoiceCallMessages(
                         decisionConversationId,
@@ -509,19 +557,12 @@ class VoiceCallService : Service(), KoinComponent {
                                     UIMessageAnnotation.VoiceCall(
                                         decisionCallId ?: "",
                                         showInChat = true,
+                                        ringingDecision = true,
                                     )
                                 ),
                             )
                         ),
                     )
-                    if (usePaiVoice) {
-                        // PaiVoice 后端生成不走本地监控，字幕先显示这句；
-                        // 接通后让后端把这句念出来，后端上下文也知道他说过
-                        dialogueLines.add(DialogueLine(speaker = "assistant", text = greeting))
-                        updateDialogueUI()
-                        savedDecisionGreeting = greeting
-                        greetAfterAccept = true
-                    }
                 }
                 acceptCall()
             } else {
@@ -581,12 +622,13 @@ class VoiceCallService : Service(), KoinComponent {
                     UIMessage(
                         role = MessageRole.ASSISTANT,
                         parts = listOf(UIMessagePart.Text(text)),
-                        // 通话期间的话都带标识：响铃拒接留言进上下文也标通话，
-                        // 聊天框照常显示这一句
+                        // 响铃拒接留言是聊天框文字：标 ringingDecision，
+                        // 进上下文知道是响铃时在聊天框说的，不冒充通话中
                         annotations = listOf(
                             UIMessageAnnotation.VoiceCall(
                                 callRecordId ?: "",
                                 showInChat = true,
+                                ringingDecision = true,
                             )
                         ),
                     ),
@@ -633,33 +675,51 @@ class VoiceCallService : Service(), KoinComponent {
                 it.copy(errorMessage = "没有麦克风权限，他听不见你说话；可以打字，或去系统设置给橘瓣开麦克风权限后重新拨打。")
             }
         }
-        // Eli 主动打来、她刚接听：他要知道已经接通，并由他先开口，
-        // 回复直接进通话界面字幕。她打来、AI 决定接听那条不走这里，
-        // 决策轮已经先说了一句，避免接通后重复问候。
+        // 接通触发（两个方向都走）：后台告诉他已经接通、由他先开口，
+        // 回复进通话界面字幕并带情绪标签朗读。她打来时响铃决策句
+        // 只在聊天框，接通首句是新生成的一句，不重复决策句。
         val shouldGreetAfterAnswer = callIncoming || greetAfterAccept
         val greetingReason = if (callIncoming) incomingReason else ""
         if (usePaiVoice) {
+            // 响铃时建客户端抓的历史快照里没有响铃决策句（那时还没生成），
+            // 接通时按当前窗口重建，后端历史才带决策句+标识。
+            // 客户端响铃阶段还没 start，重建不丢连接状态。
+            initPaiVoiceClient()
             startPaiVoiceClient()
             if (shouldGreetAfterAnswer) {
                 triggerPaiVoiceIncomingGreeting(
                     greetingReason,
                     incoming = callIncoming,
-                    alreadySaid = savedDecisionGreeting,
                 )
             }
         } else {
             val acceptedCallId = callRecordId
             serviceScope.launch {
                 voiceManager?.startCall()
-                // 语音管理器启动后再监控回复：她拨来时他先说的那句已存进窗口，
-                // 监控一开始就会显示并朗读；太早监控会因管理器未 active 把第一句吞掉。
+                // 语音管理器启动后再监控回复并触发接通首句：响铃决策句
+                // 只在聊天框、监控会排除它；太早监控会因管理器未 active
+                // 把接通首句吞掉。
                 if (callRecordId == acceptedCallId && _uiState.value.isConnected) {
                     startConversationMonitor()
                     if (shouldGreetAfterAnswer) {
                         triggerLocalIncomingGreeting(
                             callId = acceptedCallId ?: "",
-                            reason = if (callIncoming) greetingReason
-                            else "这通电话是她打给你的，你刚刚接听了。",
+                            note = if (callIncoming) {
+                                if (greetingReason.isNotBlank()) {
+                                    "你打来时想说的是：「$greetingReason」。"
+                                } else {
+                                    "这通电话是你主动打给她的。"
+                                }
+                            } else {
+                                "这通电话是她打给你的，你刚刚接听了。" +
+                                    if (lastRingingDecisionText.isNotBlank()) {
+                                        "响铃时你在聊天框里回她的是：「$lastRingingDecisionText」，" +
+                                            "接通首句不要原样重复那句。"
+                                    } else {
+                                        "响铃时你已经在聊天框里回过她一句了，" +
+                                            "接通首句不要原样重复那句。"
+                                    }
+                            },
                         )
                     }
                 }
@@ -674,7 +734,7 @@ class VoiceCallService : Service(), KoinComponent {
      * 回复带 VoiceCall 标记存回同一窗口，通话监控随即显示字幕并朗读；
      * 她若抢先说话/打字，ChatService 会作废这句问候，她那轮照常回复。
      */
-    private fun triggerLocalIncomingGreeting(callId: String, reason: String) {
+    private fun triggerLocalIncomingGreeting(callId: String, note: String) {
         if (!callAnswered || !isInCall() || callRecordId != callId) return
         generation++
         val greetingGeneration = generation
@@ -682,11 +742,6 @@ class VoiceCallService : Service(), KoinComponent {
         lastAssistantText = ""
         voiceManager?.setThinking(true)
         _uiState.update { it.copy(status = VoiceCallStatus.Processing) }
-        val note = if (reason.isNotBlank()) {
-            "你打来时想说的是：「$reason」。"
-        } else {
-            "这通电话是你主动打给她的。"
-        }
         val job = chatService.triggerVoiceCallContextReply(
             conversationId = conversationId,
             contextNote = note,
@@ -715,7 +770,6 @@ class VoiceCallService : Service(), KoinComponent {
     private fun triggerPaiVoiceIncomingGreeting(
         reason: String,
         incoming: Boolean = true,
-        alreadySaid: String? = null,
     ) {
         val instruction = buildString {
             if (incoming) {
@@ -724,20 +778,26 @@ class VoiceCallService : Service(), KoinComponent {
                 append("[后台静默带入，她看不见这一段] 她给你打来电话，你刚刚接听了，电话已经接通。")
             }
             if (reason.isNotBlank()) append("你打来时想说的是：「$reason」。")
-            if (!alreadySaid.isNullOrBlank()) {
-                append(
-                    "你接听时已经决定先说这句：「$alreadySaid」。" +
-                        "现在把这句原样说出来（可以带情绪标签），不要改字、不要再加别的话。"
-                )
-            } else {
-                append(
-                    "现在必须由你先开口，结合刚才的上下文自然地说一两句短话；" +
-                        "不要提这段提示，不要假装她已经先说话。"
-                )
+            if (!incoming) {
+                if (lastRingingDecisionText.isNotBlank()) {
+                    append(
+                        "响铃时你在聊天框里回她的是：「$lastRingingDecisionText」，" +
+                            "接通首句不要原样重复那句。"
+                    )
+                } else {
+                    append("响铃时你已经在聊天框里回过她一句了，接通首句不要原样重复那句。")
+                }
             }
+            append(
+                "现在必须由你先开口，结合刚才的上下文自然地说一两句短话；" +
+                    "这一句显示在通话界面并会被念出来，每一句都必须带英文情绪标签" +
+                    "（句首定情绪、句中可再加，一句两三个），不许出现没有标签的裸句；" +
+                    "不要提这段提示，不要假装她已经先说话。"
+            )
         }
         suppressPaiVoiceGreetingEcho = true
-        pendingCallReplyShowInChat = alreadySaid.isNullOrBlank()
+        // 接通首句聊天框也留一句（显示剥标签），同本地路径定版
+        pendingCallReplyShowInChat = true
         lastTypedText = instruction
         lastTypedAtMs = System.currentTimeMillis()
         _uiState.update { it.copy(status = VoiceCallStatus.Processing) }
@@ -803,9 +863,26 @@ class VoiceCallService : Service(), KoinComponent {
      */
     fun toggleMute() {
         isMuted = !isMuted
-        voiceManager?.mute(isMuted)
-        paiVoiceClient?.setMuted(isMuted)
-        _uiState.update { it.copy(isMuted = isMuted) }
+        val localOk = voiceManager?.mute(isMuted) ?: true
+        val paiOk = paiVoiceClient?.setMuted(isMuted) ?: true
+        if (!isMuted && (!localOk || !paiOk)) {
+            // 解除静音重建麦克风失败（权限被撤等）：保持静音显示，
+            // 不能界面说已开麦、实际他什么都听不见
+            isMuted = true
+            _uiState.update {
+                it.copy(
+                    isMuted = true,
+                    amplitudes = it.amplitudes + 0f,
+                    errorMessage = "麦克风没打开，检查录音权限后再解除静音。"
+                )
+            }
+            dbg("MUTE ERROR", "unmute failed, stay muted")
+            return
+        }
+        _uiState.update { it.copy(isMuted = isMuted, amplitudes = if (isMuted) it.amplitudes + 0f else it.amplitudes) }
+        // 静音=麦克风停录、流式 ASR 不再录（两条路径都已停采集）；
+        // 打字照常，查岗计时不重置（静音沉默仍算没回话）
+        dbg("MUTE", "muted=" + isMuted + " micCapture=" + if (isMuted) "stopped" else "resumed")
         Log.d(TAG, "静音状态: $isMuted")
     }
     
@@ -874,6 +951,10 @@ class VoiceCallService : Service(), KoinComponent {
                 val busy = _uiState.value.status != VoiceCallStatus.Listening ||
                     pendingQueue.isNotEmpty() ||
                     incomingGreetingJob?.isActive == true ||
+                    visionReplyJob?.isActive == true ||
+                    (usePaiVoice && (paiVoicePlaying ||
+                        paiVoiceServerMode == "thinking" ||
+                        paiVoiceServerMode == "speaking")) ||
                     voiceManager?.state?.value?.isSpeaking == true ||
                     voiceManager?.state?.value?.isThinking == true ||
                     customTtsState?.isSpeaking?.value == true
@@ -1002,9 +1083,15 @@ class VoiceCallService : Service(), KoinComponent {
             if (next != VideoMode.Off) {
                 paiVoiceClient?.setVideoMode(companion = next == VideoMode.Companion)
                 startPaiVoiceFrameLoop()
+                // 本地视觉链读设置页配置（后端不读），中途开相机也要补建/重启采集
+                if (visionChain == null) initVisionChain()
+                else if (cameraJob == null || cameraJob?.isActive != true) startCameraCapture()
             } else {
                 paiVoiceFrameJob?.cancel()
                 paiVoiceFrameJob = null
+                cameraJob?.cancel()
+                cameraJob = null
+                pendingVisionNote = null
             }
         } else if (next == VideoMode.Off) {
             cameraJob?.cancel()
@@ -1033,6 +1120,14 @@ class VoiceCallService : Service(), KoinComponent {
         if (!_uiState.value.isVideoOn) return
         latestPreviewFrame = jpeg
         latestPreviewFrameAtMs = System.currentTimeMillis()
+        previewFrameCount++
+        // 帧到达调试：第一帧 + 每 15 秒一条，确认抽帧真的进服务了（不带图片数据）
+        if (previewFrameCount == 1L ||
+            latestPreviewFrameAtMs - lastPreviewFrameDbgAtMs >= 15_000
+        ) {
+            lastPreviewFrameDbgAtMs = latestPreviewFrameAtMs
+            dbg("VISION_FRAME", "count=" + previewFrameCount + " bytes=" + jpeg.size)
+        }
     }
     
     // ========== 初始化模块 ==========
@@ -1139,11 +1234,15 @@ class VoiceCallService : Service(), KoinComponent {
     }
     
     private fun initVisionChain() {
+        // 重建前释放旧链，避免旧 scope/监听器残留回调进新通话
+        visionChain?.release()
+        visionChain = null
         val chain = VisionChain()
         // 按 VisionChain 源码设计：视觉模型降级链来自设置页「视觉模型配置」
         // （vision_config/backends，和 SettingVisionPage 同一份存储），
         // 之前从没加载过，backends 一直为空、他什么都看不到。
         chain.backends = loadVisionBackends()
+        chain.debugLog = { msg -> dbg("VISION", msg) }
         chain.listener = object : VisionChain.Listener {
             override fun onObservation(description: String) {
                 handleVisionNote("你刚从画面里看到：$description", description)
@@ -1164,7 +1263,13 @@ class VoiceCallService : Service(), KoinComponent {
 
     private fun loadVisionBackends(): List<VisionChain.VisionBackend> {
         val prefs = getSharedPreferences("vision_config", MODE_PRIVATE)
-        val json = prefs.getString("backends", null) ?: return emptyList()
+        val json = prefs.getString("backends", null)
+        if (json == null) {
+            // 设置页从没保存过：默认占位（百炼 qwen-vl-max 空 key）不落盘，
+            // 这里读不到就是没配，调试通知说清，别让她以为配了
+            dbg("VISION", "config none saved (vision_config/backends empty)")
+            return emptyList()
+        }
         return runCatching {
             val array = JSONArray(json)
             buildList {
@@ -1182,7 +1287,15 @@ class VoiceCallService : Service(), KoinComponent {
                         backend.model.isNotBlank()
                     ) add(backend)
                 }
+            }.also { loaded ->
+                dbg(
+                    "VISION",
+                    "config total=" + array.length() + " usable=" + loaded.size +
+                        " models=" + loaded.joinToString(",") { it.model }
+                )
             }
+        }.onFailure {
+            dbg("VISION", "config parse failed: " + (it.message ?: it.javaClass.simpleName))
         }.getOrDefault(emptyList())
     }
 
@@ -1192,8 +1305,11 @@ class VoiceCallService : Service(), KoinComponent {
      * 忙时（在想/在说/有排队输入）先攒着，采集循环里空闲了再带。
      */
     private fun handleVisionNote(note: String, displayText: String) {
-        // listener 可能在 VisionChain 的 IO 线程回调，统一切回服务主线程串行处理
+        // listener 可能在 VisionChain 的 IO 线程回调，统一切回服务主线程串行处理。
+        // 捕获当通 callId：挂断后迟到的描述不能串进下一通电话。
+        val noteCallId = callRecordId
         serviceScope.launch {
+            if (noteCallId == null || callRecordId != noteCallId || !isInCall()) return@launch
             _uiState.update { it.copy(lastFrameDescription = displayText) }
             pendingVisionNote = note
             dbg("VISION", note.take(80))
@@ -1203,9 +1319,19 @@ class VoiceCallService : Service(), KoinComponent {
 
     private fun maybeTriggerVisionReply() {
         val note = pendingVisionNote ?: return
-        if (!callAnswered || !isInCall() || usePaiVoice) return
-        // 接听首句还没说完时不让画面观察抢先触发第二轮
+        if (!callAnswered || !isInCall()) return
+        // 摄像头已关：关之前攒下的观察不再触发，他这会儿看不到画面
+        if (_uiState.value.videoMode == VideoMode.Off) {
+            pendingVisionNote = null
+            return
+        }
+        // 接听首句/上一轮画面回复还没结束时不抢先触发第二轮
         if (incomingGreetingJob?.isActive == true) return
+        if (visionReplyJob?.isActive == true) return
+        if (usePaiVoice && (paiVoicePlaying ||
+                paiVoiceServerMode == "thinking" ||
+                paiVoiceServerMode == "speaking")
+        ) return
         // 他说话/思考/TTS 还在播时只攒着，不触发打断
         if (_uiState.value.status != VoiceCallStatus.Listening) return
         if (pendingQueue.isNotEmpty()) return
@@ -1214,17 +1340,51 @@ class VoiceCallService : Service(), KoinComponent {
         if (customTtsState?.isSpeaking?.value == true) return
         val now = System.currentTimeMillis()
         if (now - lastVisionTriggerAtMs < 15_000) return
+        if (usePaiVoice && paiVoiceClient == null) return
         pendingVisionNote = null
         lastVisionTriggerAtMs = now
+        if (usePaiVoice) {
+            // 后端没有系统事件协议：画面描述走静默 text 带入（同接听首句做法），
+            // 回显抑制、不记字幕、不成对写回，只留他的回复。
+            // 只在聆听态发（上面已判），不打断他说话。
+            suppressPaiVoiceGreetingEcho = true
+            pendingCallReplyShowInChat = false
+            paiVoiceClient?.sendText(
+                "[后台静默带入 · 视频通话画面，她看不见这一段] " + note +
+                    "。你们正在视频通话，这是你从她的摄像头画面里看到的，" +
+                    "不是她说的话，她没有在等你回复。心里有数即可，" +
+                    "想开口就简短自然地说，不想开口只回一个「·」。"
+            )
+            dbg("VISION", "note sent to PaiVoice backend")
+            return
+        }
         generation++
         ttsSentLength = 0
         lastAssistantText = ""
-        chatService.triggerVoiceCallContextReply(
+        // 画面触发也占思考态：不占的话状态还是聆听，查岗/下一帧观察/
+        // 她的话会和这一轮并发，回复叠在一起念
+        voiceManager?.setThinking(true)
+        _uiState.update { it.copy(status = VoiceCallStatus.Processing) }
+        val visionGeneration = generation
+        val visionCallId = callRecordId
+        val job = chatService.triggerVoiceCallContextReply(
             conversationId = conversationId,
             contextNote = note,
             callId = callRecordId ?: "",
             videoObservation = true,
         )
+        visionReplyJob = job
+        job.invokeOnCompletion {
+            if (visionReplyJob === job) visionReplyJob = null
+            // 他回「·」沉默时监控不会切状态，这里兜底回聆听；
+            // 已开口朗读（Speaking）或她已插话（generation 变了）不碰
+            if (callRecordId == visionCallId && generation == visionGeneration &&
+                _uiState.value.status == VoiceCallStatus.Processing
+            ) {
+                voiceManager?.setThinking(false)
+                _uiState.update { it.copy(status = VoiceCallStatus.Listening) }
+            }
+        }
     }
 
 
@@ -1243,6 +1403,7 @@ class VoiceCallService : Service(), KoinComponent {
             callContext = callContext,
             listener = object : PaiVoiceClient.Listener {
                 override fun onState(mode: String, callSessionId: String?) {
+                    paiVoiceServerMode = mode
                     _uiState.update {
                         it.copy(
                             status = when (mode) {
@@ -1286,11 +1447,6 @@ class VoiceCallService : Service(), KoinComponent {
                     // 后端模型模仿通话标识时去掉，不进字幕/写回/TTS 后续处理
                     val text = me.rerere.rikkahub.voice.stripVoiceCallMarkers(rawText)
                     if (text.isBlank()) return
-                    // 决策问候复述：已落盘+上字幕，只朗读不重复记
-                    if (text == savedDecisionGreeting) {
-                        savedDecisionGreeting = null
-                        return
-                    }
                     // 服务端整句下发 reply_text；若将来流式下发，前缀续写时更新同一行
                     val last = dialogueLines.lastOrNull { it.speaker == "assistant" }
                     if (last != null && text.startsWith(last.text) &&
@@ -1347,16 +1503,29 @@ class VoiceCallService : Service(), KoinComponent {
                 }
 
                 override fun onPlayingChanged(playing: Boolean) {
+                    paiVoicePlaying = playing
                     _uiState.update {
                         it.copy(
-                            status = if (playing) VoiceCallStatus.Speaking
-                            else if (it.status == VoiceCallStatus.Speaking) VoiceCallStatus.Listening
-                            else it.status
+                            status = when {
+                                playing -> VoiceCallStatus.Speaking
+                                // 句间播放空窗：后端还在想/说就保持原状态，
+                                // 不能误报聆听让画面/查岗静默 text 打断生成
+                                paiVoiceServerMode == "thinking" ->
+                                    VoiceCallStatus.Processing
+                                paiVoiceServerMode == "speaking" -> it.status
+                                it.status == VoiceCallStatus.Speaking ->
+                                    VoiceCallStatus.Listening
+                                else -> it.status
+                            }
                         )
                     }
                 }
 
                 override fun onLevel(rms: Float) {
+                    // 同本地路径：电平节流到 10 次/秒，避免 50 次/秒重组
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastPaiLevelAt < 100L) return
+                    lastPaiLevelAt = nowMs
                     _uiState.update {
                         it.copy(amplitudes = (it.amplitudes + rms).takeLast(60))
                     }
@@ -1454,14 +1623,17 @@ class VoiceCallService : Service(), KoinComponent {
                 .joinToString("") { it.text }.trim()
             if (rawText.isBlank()) return@forEach
             // 通话原文带标识发给后端，分清通话里说的和打字聊的
-            val text = if (msg.isVoiceCallMessage) {
-                when (msg.role) {
+            val ringingDecision = msg.annotations.any {
+                it is UIMessageAnnotation.VoiceCall && it.ringingDecision
+            }
+            val text = when {
+                ringingDecision -> "[响铃时你在聊天框里说的话] $rawText"
+                msg.isVoiceCallMessage -> when (msg.role) {
                     MessageRole.USER -> "[通话中·她说的话] $rawText"
                     MessageRole.ASSISTANT -> "[通话中·你说的话] $rawText"
                     else -> rawText
                 }
-            } else {
-                rawText
+                else -> rawText
             }
             val role = when (msg.role) {
                 MessageRole.USER -> "user"
@@ -1607,9 +1779,18 @@ class VoiceCallService : Service(), KoinComponent {
             conversation.collect { conv ->
                 // 按 id 追踪本通每条回复的朗读进度：问候后紧跟她说话/
                 // 通话条/主动消息，问候也不会被「只看最后一条」漏念。
-                val callMessages = conv.currentMessages.filter { msg ->
+                // 只扫还没念完的那条起：以前每次流式更新都把本通所有回复
+                // 全量 filter+拼文本，通话越久单次开销越大（O(n^2)），
+                // 说几句后就开始卡。已念完的旧消息不再碰。
+                val allMessages = conv.currentMessages
+                val startIdx = lastAssistantMessageId?.let { id ->
+                    allMessages.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+                } ?: 0
+                val callMessages = allMessages.subList(startIdx, allMessages.size).filter { msg ->
+                    // 响铃决策句只在聊天框：不进字幕、不朗读
                     msg.role == MessageRole.ASSISTANT && msg.annotations.any {
-                        it is UIMessageAnnotation.VoiceCall && it.callId == callRecordId
+                        it is UIMessageAnnotation.VoiceCall &&
+                            it.callId == callRecordId && !it.ringingDecision
                     }
                 }
                 for (message in callMessages) {
@@ -1618,29 +1799,33 @@ class VoiceCallService : Service(), KoinComponent {
                     if (text.isBlank()) continue
                     val alreadySpoken = spokenTextById[message.id].orEmpty()
                     if (text == alreadySpoken) continue
-                    val delta = if (text.startsWith(alreadySpoken)) {
-                        text.substring(alreadySpoken.length)
-                    } else {
-                        text
-                    }
+                    // 流式文本偶尔非纯追加（标签被剥/重写）：只念共同
+                    // 前缀之后的新部分，整段重念会把说过的话再念一遍
+                    val common = text.commonPrefixWith(alreadySpoken).length
+                    val delta = text.substring(common)
                     spokenTextById[message.id] = text
                     lastAssistantMessageId = message.id
                     lastAssistantText = text
-                    handleAssistantResponse(text, delta)
+                    handleAssistantResponse(text, delta, message.id)
                 }
             }
         }
     }
 
-    private suspend fun handleAssistantResponse(fullText: String, newText: String) {
+    private suspend fun handleAssistantResponse(
+        fullText: String,
+        newText: String,
+        messageId: Uuid? = null,
+    ) {
         dbg("ASSISTANT", "handleResponse len=" + fullText.length + " delta=" + newText.length)
         if (newText.isEmpty()) return
         ttsSentLength = fullText.length
 
-        // 更新对话记录：更新最后一条assistant行而不是每次加新行
+        // 更新对话记录：同一条消息更新同一行（问候后紧跟新回复是
+        // 不同 messageId，另起一行，不靠前缀/时间猜）
         val lastAssistant = dialogueLines.lastOrNull { it.speaker == "assistant" }
-        if (lastAssistant != null && fullText.startsWith(lastAssistant.text) &&
-            System.currentTimeMillis() - lastAssistant.timestamp < 10000
+        if (lastAssistant != null && messageId != null &&
+            messageId == lastDialogueAssistantMessageId
         ) {
             val idx = dialogueLines.lastIndexOf(lastAssistant)
             dialogueLines[idx] = lastAssistant.copy(text = fullText)
@@ -1652,6 +1837,7 @@ class VoiceCallService : Service(), KoinComponent {
                     timestamp = System.currentTimeMillis()
                 )
             )
+            lastDialogueAssistantMessageId = messageId
         }
         updateDialogueUI()
 
@@ -1682,6 +1868,18 @@ class VoiceCallService : Service(), KoinComponent {
                     try {
                         val jpeg = captureCurrentFrame()
                         val chain = visionChain
+                        // 无帧/链禁用每 3 秒一轮，只 15 秒报一次，
+                        // 免得同标题节流把 describe 结果通知挤掉
+                        val dbgNow = System.currentTimeMillis()
+                        if (dbgNow - lastVisionNoFrameDbgAtMs >= 15_000) {
+                            if (jpeg == null) {
+                                lastVisionNoFrameDbgAtMs = dbgNow
+                                dbg("VISION", "no frame (preview frames=" + previewFrameCount + ")")
+                            } else if (chain == null || !chain.isEnabled) {
+                                lastVisionNoFrameDbgAtMs = dbgNow
+                                dbg("VISION", "frame ok but vision chain disabled")
+                            }
+                        }
                         if (jpeg != null && chain != null && chain.isEnabled) {
                             when (_uiState.value.videoMode) {
                                 // 实时：画面变了且过了最小间隔才描述（VisionChain.shouldDescribe

@@ -49,14 +49,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
-import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.rikkahub.data.service.MemoryBankService
 import me.rerere.ai.provider.ProviderManager
@@ -71,7 +69,6 @@ import me.rerere.ai.ui.finishReasoning
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.ai.ui.isVoiceCallHidden
 import me.rerere.ai.ui.isVoiceCallMessage
-import me.rerere.ai.ui.voiceCallSummary
 import me.rerere.ai.ui.voiceCallSummaryContextText
 import me.rerere.ai.ui.withVoiceCallContextMarker
 import me.rerere.common.android.Logging
@@ -269,12 +266,11 @@ class ChatService(
     }
 
     init {
-        // Register Xinchao signal listener
-        XinchaoInjector.register()
-        debugNotify("init: register ok")
+        // 先挂回调再注册监听：反过来中间到达的信号只能排队，
+        // 明明有落盘窗口也触发不了回复，要等她打开窗口补触发
         XinchaoInjector.onSignalForChat = { signalText ->
             debugNotify("callback FIRED")
-            val convId = XinchaoInjector.lastActiveConversationId
+            val convId = XinchaoInjector.activeConversationId()
             if (convId != null) {
                 debugNotify("triggerXinchaoReply for conv=" + convId.toString().take(8))
                 triggerXinchaoReply(convId, signalText)
@@ -284,8 +280,8 @@ class ChatService(
                 false
             }
         }
-
-
+        XinchaoInjector.register()
+        debugNotify("init: register ok")
     }
 
     fun cleanup() = runCatching {
@@ -408,6 +404,9 @@ class ChatService(
     // ---- 初始化对话 ----
 
     suspend fun initializeConversation(conversationId: Uuid) {
+        // 打开窗口就是当前窗口：心潮信号触发回复找这个窗口，
+        // 不能只靠她发过消息才记（重启后没发消息信号就只排队不触发）
+        XinchaoInjector.setLastActiveConversationId(conversationId)
         getOrCreateSession(conversationId) // 确保 session 存在
         // 总是从数据库重新加载最新数据，确保能显示主动消息等新内容
         val conversation = conversationRepo.getConversationById(conversationId)
@@ -429,6 +428,11 @@ class ChatService(
                 newConversation = true
             ).updateCurrentMessages(assistant.presetMessages)
             updateConversation(conversationId, newConversation)
+        }
+        // 之前因找不到窗口排队的较新心潮信号，窗口打开了就补触发回复
+        XinchaoInjector.drainFreshPendingSignalText()?.let { signalText ->
+            debugNotify("drain pending signal -> trigger")
+            triggerXinchaoReply(conversationId, signalText)
         }
     }
 
@@ -453,7 +457,7 @@ class ChatService(
                 } ?: emptyList()
         }
         // Track last active conversation for Xinchao signal injection
-        XinchaoInjector.lastActiveConversationId = conversationId
+        XinchaoInjector.setLastActiveConversationId(conversationId)
 
         // 通话中她从聊天框打字进来也算回话：重置一分钟查岗计时
         if (annotations.isNotEmpty()) {
@@ -771,7 +775,12 @@ class ChatService(
      * 模型出错/没调工具时默认接听，不把电话卡死。
      */
     suspend fun decideVoiceCallAnswer(conversationId: Uuid, video: Boolean): VoiceCallAnswerDecision {
-        return try {
+        // 与心潮等静默触发串行（见 silentTriggerMutex）：响铃也算通话中，
+        // 心潮信号不能和接听决策并行生成。调用方有 60 秒超时兜底默认
+        // 接听，排队等一轮静默生成不会把电话卡死；挂断会取消决策协程，
+        // 等锁/持锁都会随取消释放。
+        return silentTriggerMutex.withLock {
+        try {
             val session = getOrCreateSession(conversationId)
             session.getJob()?.let { if (it.isActive) it.join() }
             val settings = settingsStore.settingsFlow.first()
@@ -798,9 +807,12 @@ class ChatService(
                         "她突然给你打来${if (video) "视频" else "语音"}电话，正在响铃等你接。" +
                         "接不接由你自己决定：想接就接，不想接、没心情、想让她等一会儿，也可以不接。" +
                         "先结合你们刚才聊的上下文，自然地对她说一两句短话，然后立刻调用 answer_voice_call 工具：" +
-                        "接听传 accept=true，你刚说的话就是接通后你说的第一句；" +
-                        "不接传 accept=false，她会先看到「对方已拒绝」，再看到你刚留的话。" +
-                        "只说正文，不要 markdown、thinking、代码、JSON，也不要提系统事件或工具。"
+                        "你这句话会显示在聊天框里，不会显示在通话界面，也不会被念出来，" +
+                        "是打字聊天，禁止携带情绪标签，只写正文。" +
+                        "接听传 accept=true；接通后后台会另外告诉你已经接通、" +
+                        "让你在通话界面先开口说话，那句是新的一句，不要把聊天框这句当通话首句。" +
+                        "不接传 accept=false，她会先看到「对方已拒绝」，再在聊天框看到你刚留的话。" +
+                        "不要 markdown、thinking、代码、JSON，也不要提系统事件或工具。"
                 )
             }
             // 事件走 extraSystemPrompt 进顶层系统层：尾部 SYSTEM 中转常丢，
@@ -862,7 +874,13 @@ class ChatService(
                 replyText.contains("\"accept\"\\s*:\\s*true".toRegex()) -> true
                 else -> true
             }
-            val message = (if (replyText.startsWith("{")) jsonMessage else replyText)
+            // 响铃决策句进聊天框：硬剥情绪标签/通话标识再返回，
+            // 落盘和显示都是干净正文（提示词已禁，兜底防模型模仿历史标签）
+            val message = me.rerere.rikkahub.voice.stripEmotionTags(
+                me.rerere.rikkahub.voice.stripVoiceCallMarkers(
+                    if (replyText.startsWith("{")) jsonMessage else replyText
+                )
+            )
                 .removeSuffix("[JUMP]")
                 .trim()
                 .takeUnless { it == "[SKIP]" || it == "·" || it == "[PASS]" }
@@ -873,6 +891,7 @@ class ChatService(
         } catch (e: Exception) {
             Log.w(TAG, "decideVoiceCallAnswer failed, default accept", e)
             VoiceCallAnswerDecision(true)
+        }
         }
     }
 
@@ -907,24 +926,37 @@ class ChatService(
         // 如果不等待，这里基于当下状态追加的新节点会占据下一个 index 位置，
         // 导致主生成流程后续到达的 chunk 被错误地合并进这条主动消息节点里，
         // 表现为消息分支 <2/2> 错乱、内容被覆盖。
-        session.getJob()?.let { job ->
-            // 自己占了生成位时不能 join 自己（死锁）
-            if (job.isActive && job != currentCoroutineContext()[Job]) {
-                Log.i(TAG, "appendProactiveAiMessageUnderLock: waiting for ongoing generation to finish, conversationId=$conversationId")
-                job.join()
+        // 查 job 与拿锁之间她可能刚发新消息、生成刚启动：只查一次
+        // 会在流式生成中途把节点插进去，chunk 按位置对齐就串了。
+        // 所以拿锁后再复查一次，有新生成就放锁等它结束、重来一轮
+        while (true) {
+            session.getJob()?.let { job ->
+                // 自己占了生成位时不能 join 自己（死锁）
+                if (job.isActive && job != currentCoroutineContext()[Job]) {
+                    Log.i(TAG, "appendProactiveAiMessageUnderLock: waiting for ongoing generation to finish, conversationId=$conversationId")
+                    job.join()
+                }
             }
-        }
-
-        session.saveMutex.withLock {
-            // 优先从数据库读取完整对话，避免 session 被 idle 清除后用空对话覆盖数据库已有数据
-            val currentConversation = conversationRepo.getConversationById(conversationId)
-                ?: session.state.value
-            val updated = currentConversation.copy(
-                messageNodes = currentConversation.messageNodes + messages.map { it.toMessageNode() },
-                updateAt = java.time.Instant.now()
-            )
-            updateConversation(conversationId, updated)
-            saveConversation(conversationId, updated)
+            val appended = session.saveMutex.withLock {
+                val jobNow = session.getJob()
+                if (jobNow != null && jobNow.isActive &&
+                    jobNow != currentCoroutineContext()[Job]
+                ) {
+                    false
+                } else {
+                    // 优先从数据库读取完整对话，避免 session 被 idle 清除后用空对话覆盖数据库已有数据
+                    val currentConversation = conversationRepo.getConversationById(conversationId)
+                        ?: session.state.value
+                    val updated = currentConversation.copy(
+                        messageNodes = currentConversation.messageNodes + messages.map { it.toMessageNode() },
+                        updateAt = java.time.Instant.now()
+                    )
+                    updateConversation(conversationId, updated)
+                    saveConversation(conversationId, updated)
+                    true
+                }
+            }
+            if (appended) break
         }
     }
 
@@ -942,8 +974,25 @@ class ChatService(
      * Signal is injected into system prompt, NOT into chat history.
      * Only the AI reply is saved to conversation. User never sees the signal in chat.
      */
+    // 静默触发串行：心潮信号、通话内触发（接通首句/画面/查岗）、
+    // 响铃接听决策、挂断后回复共用同一把锁，一轮没生成完下一轮排队等，
+    // 不并行生成两条基于同一历史的回复（通话中心潮信号撞上画面/查岗
+    // 也一样）。这些触发都不注册 session 生成位：注册了她一发消息
+    // sendMessage 就会把静默轮取消掉，心潮峰值回复和挂断回复就丢了。
+    // 她正常发消息不拿这把锁、不排队，照常优先；静默轮生成期间她发了
+    // 新消息的既有处理不变（心潮回复保留、通话内回复作废、挂断回复等
+    // 她那轮结束再落盘）。
+    // 死锁面：Mutex 不可重入，持锁的生成里绝不能同步等另一个静默触发。
+    // 现有路径都不会：工具只发信号就返回（end_voice_call 只 post 挂断、
+    // request_voice_call 只发事件），挂断回复由 appendVoiceCallSummary/
+    // notifyVoiceCallDeclined 另起协程排队等锁，心潮回调和通话触发也都
+    // 是另起协程；持锁期间 join 的 session job 是她那轮/主动消息生成，
+    // 它们不拿这把锁。
+    private val silentTriggerMutex = kotlinx.coroutines.sync.Mutex()
+
     fun triggerXinchaoReply(conversationId: Uuid, signalText: String) {
         appScope.launch(Dispatchers.IO) {
+            silentTriggerMutex.withLock {
             try {
                 debugNotify("triggerXinchaoReply STARTED")
                 val session = getOrCreateSession(conversationId)
@@ -1027,7 +1076,13 @@ class ChatService(
                     appendLine()
                     append(signalText)
                     appendLine()
-                    append("这是你自己的感觉浮上来了，不是她说的话。她没有在等你回复。要不要接、接了做什么，由你决定；不想动就只回一个「·」。")
+                    append(
+                        // 【心潮】是他自己的感觉，【小屋桥】是她留的话，不能混为一谈：
+                        // 小屋留话若也说成"你的感觉"，他会把她的话当成自己的情绪
+                        "上面【心潮】开头的是你自己的感觉浮上来了，不是她说的话；" +
+                            "【小屋桥】开头的是她在小屋留的话。" +
+                            "她没有在等你回复。要不要接、接了做什么，由你决定；不想动就只回一个「·」。"
+                    )
                     // 没在通话时心潮回复是文字：结束提醒放信号之后再压一次，
                     // 防信号/历史标签把禁标签盖过
                     if (!me.rerere.rikkahub.voice.ActiveCallContext
@@ -1130,7 +1185,10 @@ class ChatService(
                 }
                 if (replyText.isBlank()) { debugNotify("STOP: empty reply"); return@launch }
                 // 手册约定：不想动只回「·」，不显示、不存记录，当他没开口。
-                if (replyText == "·") { debugNotify("STOP: he chose silence"); return@launch }
+                // 沉默的几种写法都不显示、不存记录（·。/「·」/[PASS] 同理）
+                if (replyText in setOf("·", "·。", "「·」", "[PASS]", "[SKIP]")) {
+                    debugNotify("STOP: he chose silence"); return@launch
+                }
 
                 // Check if user sent new message during generation
                 val latest = conversationRepo.getConversationById(conversationId)
@@ -1138,10 +1196,16 @@ class ChatService(
                 val userSentNew = latest.messageNodes.size > nodeCountBefore &&
                     latest.messageNodes.subList(nodeCountBefore, latest.messageNodes.size)
                         .any { node -> node.messages.any { it.role == MessageRole.USER } }
-                if (userSentNew) { debugNotify("STOP: user sent new msg"); return@launch }
+                // 她生成期间发了新消息也不丢这条回复：驱力峰值就这一条，
+                // 丢了等于他没开口。落库走 appendUnderLock 等生成结束再追加，
+                // 顺序在她新消息之后，下一轮他能看到两边
+                if (userSentNew) debugNotify("user sent new msg during xinchao reply, keep reply")
 
                 // Save ONLY the AI reply (signal never enters chat history)
-                // 通话中心潮触发的回复也是通话里的话：带标识，监控朗读、聊天框剥标签
+                // 通话中心潮触发的回复也是通话里的话：带标识、通话监控
+                // 显示字幕并朗读，但聊天框隐藏——只有接通首句才进聊天框，
+                // 其余通话内回复都只在通话界面。没在通话时不带标记，
+                // 是普通可见的聊天回复。
                 val callId = me.rerere.rikkahub.voice.ActiveCallContext
                     .currentCallId(conversationId.toString())
                 val aiMessage = UIMessage(
@@ -1150,13 +1214,13 @@ class ChatService(
                         me.rerere.rikkahub.voice.stripVoiceCallMarkers(replyText)
                     )),
                     annotations = if (callId != null) {
-                        listOf(UIMessageAnnotation.VoiceCall(callId, showInChat = true))
+                        listOf(UIMessageAnnotation.VoiceCall(callId, showInChat = false))
                     } else {
                         emptyList()
                     },
                 )
                 addProactiveMessage(conversationId, aiMessage)
-                debugNotify("SUCCESS: " + replyText.take(40))
+                debugNotify("SUCCESS: reply saved")
 
                 if (!isForeground.value) {
                     val senderName = if (assistant.useAssistantAvatar) assistant.name.ifEmpty { "AI" } else model.displayName
@@ -1173,6 +1237,9 @@ class ChatService(
                 } catch (e: Exception) {
                     Log.w(TAG, "Xinchao proactive event report failed", e)
                 }
+            } catch (e: CancellationException) {
+                // 排队等锁/生成中被取消就直接走，不吞取消、不发错误通知
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "triggerXinchaoReply failed", e)
                 try {
@@ -1186,6 +1253,7 @@ class ChatService(
                     val nm = context.getSystemService(android.app.NotificationManager::class.java)
                     nm?.notify(99999, notification)
                 } catch (_: Exception) {}
+            }
             }
         }
     }
@@ -1215,7 +1283,20 @@ class ChatService(
         idleCheck: Boolean = false,
     ): Job {
         return appScope.launch(Dispatchers.IO) {
+            // 与心潮/挂断回复等静默触发串行（见 silentTriggerMutex）：
+            // 通话中心潮信号和画面/查岗/接通首句不并行生成
+            silentTriggerMutex.withLock {
             try {
+                // 排队等锁期间已经挂断/换了一通：直接放弃这一轮，
+                // 不生成一句注定作废的话还占着锁拖住挂断回复
+                if (callId.isNotBlank() &&
+                    !me.rerere.rikkahub.voice.ActiveCallContext.isActive(
+                        conversationId.toString(), callId
+                    )
+                ) {
+                    Log.i(TAG, "triggerVoiceCallContextReply: call no longer active, skip")
+                    return@launch
+                }
                 val session = getOrCreateSession(conversationId)
                 session.getJob()?.let { job ->
                     if (job.isActive) job.join()
@@ -1251,6 +1332,9 @@ class ChatService(
                         append(
                             "电话已经接通，她正在通话界面等你说话。现在必须由你先开口：" +
                                 "结合这通电话的来由和刚才的上下文，自然地说一两句短话，" +
+                                "这一句显示在通话界面并会被念出来，每一句都必须带英文情绪标签" +
+                                "（句首定情绪、句中可再加，一句两三个），不许出现没有标签的裸句；" +
+                                "响铃时你在聊天框说的话不要原样重复。" +
                                 "不要只回「·」或 [PASS]，不要假装她已经先说话，" +
                                 "也不要提接听事件、系统提示或后台注入。"
                         )
@@ -1432,10 +1516,45 @@ class ChatService(
             } catch (e: Exception) {
                 Log.e(TAG, "triggerVoiceCallContextReply failed", e)
             }
+            }
         }
     }
 
-        private fun debugNotify(msg: String) { Log.d(TAG, "xinchao: $msg") }
+        private val debugNotifyLastAt = mutableMapOf<String, Long>()
+        // 调试通知保留（她要求不关）：按状态分别 1 秒节流（照通话 dbg
+        // 同标题节流），只带状态不带信号/回复原文。全局共用一个节流
+        // 会把 callback 后紧跟的 STARTED/STOP 吞掉，反而分不清状态。
+        // 与 VoiceCallService.dbg 不撞：它用 vcs_debug 频道 + 9700 起的
+        // 自增 id，这里固定 99998 + xinchao_heartbeat 频道
+        private fun debugNotify(msg: String) {
+            Log.d(TAG, "xinchao: $msg")
+            val now = System.currentTimeMillis()
+            synchronized(debugNotifyLastAt) {
+                val key = msg.take(24)
+                if (now - (debugNotifyLastAt[key] ?: 0L) < 1_000) return
+                if (debugNotifyLastAt.size > 32) debugNotifyLastAt.clear()
+                debugNotifyLastAt[key] = now
+            }
+            try {
+                val nm = context.getSystemService(android.app.NotificationManager::class.java)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                    nm?.getNotificationChannel("xinchao_heartbeat") == null
+                ) {
+                    nm?.createNotificationChannel(
+                        android.app.NotificationChannel(
+                            "xinchao_heartbeat", "Xinchao",
+                            android.app.NotificationManager.IMPORTANCE_LOW
+                        )
+                    )
+                }
+                val notification = android.app.Notification.Builder(context, "xinchao_heartbeat")
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentTitle("Xinchao Debug")
+                    .setContentText(msg.take(120))
+                    .build()
+                nm?.notify(99998, notification)
+            } catch (_: Exception) {}
+        }
 
     /**
      * 兼容旧入口：她拒接 Eli 来电、或犹豫超时他取消时触发聊天回复。
@@ -1482,6 +1601,11 @@ class ChatService(
         eventAt: kotlinx.datetime.LocalDateTime,
         summaryText: String = "",
     ) {
+        // 与心潮/通话内触发等静默触发串行（见 silentTriggerMutex）：
+        // 挂断前那轮静默生成没结束时排队等它收尾（通话内回复会因
+        // 通话已结束作废），不和它并行生成。调用方都是另起协程，
+        // 持锁的那轮不会反过来等这里，不死锁。
+        silentTriggerMutex.withLock {
         try {
             val session = getOrCreateSession(conversationId)
 
@@ -1673,6 +1797,7 @@ class ChatService(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "generateVoiceCallEndedReply failed, conversationId=$conversationId", e)
+        }
         }
     }
 

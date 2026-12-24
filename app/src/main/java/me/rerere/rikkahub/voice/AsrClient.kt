@@ -61,6 +61,9 @@ class AsrClient(
     // Missing required parameter 'header.action' 并反复重连（2026-12-23 实测）。
     // 已知 inference 模型同理不能连 /realtime；未知模型才按地址判断。
     // 大小写不敏感：设置页手填 Qwen3-ASR 之类也要认
+    /** realtime 协议可 clear 已推音频；inference 已推的半句只能等定稿后丢弃。 */
+    val isRealtimeProtocol: Boolean get() = useRealtimeProtocol
+
     private val useRealtimeProtocol: Boolean = run {
         val m = this.model.lowercase()
         when {
@@ -202,6 +205,12 @@ class AsrClient(
         synchronized(pendingAudio) { pendingAudio.clear() }
     }
 
+    /** 静音丢弃半句用：断旧任务（定稿被连接代次忽略）并立刻连新任务。 */
+    fun restartSession() {
+        disconnect()
+        connect()
+    }
+
     /** 彻底释放（挂断后不再复用这个实例时调）：断开并关掉 OkHttp 的线程池/连接池。 */
     fun release() {
         disconnect()
@@ -211,7 +220,9 @@ class AsrClient(
 
     private var pushCount = 0
     fun pushAudio(pcm16: ShortArray) {
-        if (!isConnected) return
+        // 重连握手期间先攒着（pendingAudio 上限约 2 秒），连好补发，
+        // 免得静音后快速解除静音、开口第一句被丢掉
+        if (!isConnected && !connecting) return
         pushCount++
         if (pushCount % 50 == 1) {
             debugNotify("ASR push", "audio chunk #" + pushCount + " (" + pcm16.size + " samples) model=" + model)

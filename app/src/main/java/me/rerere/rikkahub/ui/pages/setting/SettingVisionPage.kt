@@ -66,7 +66,7 @@ fun SettingVisionPage() {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "配置视觉模型降级链：从上到下依次尝试，第一个成功的返回结果。\n用于视频通话时的画面识别和陪伴模式。",
+                text = "配置视觉模型降级链：从上到下依次尝试，第一个成功的返回结果。\n用于视频通话时的画面识别和陪伴模式。\n地址填到 /v1 即可（如 https://dashscope.aliyuncs.com/compatible-mode/v1），不要带 /chat/completions；开关打开且 Key、地址、模型名都填了才算配好。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -89,6 +89,8 @@ fun SettingVisionPage() {
             }
             
             backends.forEachIndexed { index, backend ->
+                // 稳定 key：删掉一张卡时展开/显示密码状态不串到下一张
+                key(backend.id) {
                 VisionBackendCard(
                     backend = backend,
                     onUpdate = { updated ->
@@ -100,6 +102,7 @@ fun SettingVisionPage() {
                         saveVisionBackends(context, backends)
                     }
                 )
+                }
             }
             
             Spacer(modifier = Modifier.height(80.dp))
@@ -113,7 +116,12 @@ private fun VisionBackendCard(
     onUpdate: (VisionBackendConfigUI) -> Unit,
     onDelete: () -> Unit
 ) {
-    var expanded by remember { mutableStateOf(backend.apiKey.isEmpty()) }
+    var expanded by remember {
+        mutableStateOf(
+            backend.apiKey.isBlank() || backend.baseUrl.isBlank() ||
+                backend.model.isBlank()
+        )
+    }
     var showPassword by remember { mutableStateOf(false) }
     
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -195,14 +203,16 @@ private fun VisionBackendCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val incomplete = backend.apiKey.isBlank() ||
+                        backend.baseUrl.isBlank() || backend.model.isBlank()
                     val status = when {
                         !backend.enabled -> "已禁用"
-                        backend.apiKey.isEmpty() -> "未配置 Key"
+                        incomplete -> "未填完整（Key/地址/模型名缺一不可）"
                         else -> "已启用"
                     }
                     val color = when {
                         !backend.enabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                        backend.apiKey.isEmpty() -> MaterialTheme.colorScheme.error
+                        incomplete -> MaterialTheme.colorScheme.error
                         else -> MaterialTheme.colorScheme.primary
                     }
                     
@@ -222,10 +232,22 @@ private fun VisionBackendCard(
                     }
                 }
             } else {
+                val incomplete = backend.apiKey.isBlank() ||
+                    backend.baseUrl.isBlank() || backend.model.isBlank()
+                val status = when {
+                    !backend.enabled -> "已禁用"
+                    incomplete -> "未填完整（Key/地址/模型名缺一不可）"
+                    else -> "已启用"
+                }
                 Text(
-                    text = "模型：${backend.model.ifEmpty { "未配置" }}  |  Key：${if (backend.apiKey.isEmpty()) "未配置" else "已配置"}",
+                    text = "模型：${backend.model.ifEmpty { "未配置" }}  |  " +
+                        "Key：${if (backend.apiKey.isEmpty()) "未配置" else "已配置"}  |  状态：$status",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = when {
+                        !backend.enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                        incomplete -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.primary
+                    }
                 )
             }
         }
@@ -235,6 +257,7 @@ private fun VisionBackendCard(
 // ========== 数据 ==========
 
 data class VisionBackendConfigUI(
+    val id: String = java.util.UUID.randomUUID().toString(),
     val name: String,
     val apiKey: String,
     val baseUrl: String,
@@ -254,10 +277,13 @@ private fun loadVisionBackends(context: Context): List<VisionBackendConfigUI> {
                 val obj = array.getJSONObject(i)
                 list.add(
                     VisionBackendConfigUI(
-                        name = obj.getString("name"),
-                        apiKey = obj.getString("apiKey"),
-                        baseUrl = obj.getString("baseUrl"),
-                        model = obj.getString("model"),
+                        id = obj.optString("id").ifBlank {
+                            java.util.UUID.randomUUID().toString()
+                        },
+                        name = obj.optString("name"),
+                        apiKey = obj.optString("apiKey"),
+                        baseUrl = obj.optString("baseUrl"),
+                        model = obj.optString("model"),
                         enabled = obj.optBoolean("enabled", true)
                     )
                 )
@@ -293,6 +319,7 @@ private fun saveVisionBackends(context: Context, backends: List<VisionBackendCon
     
     backends.forEach { backend ->
         array.put(JSONObject().apply {
+            put("id", backend.id)
             put("name", backend.name)
             put("apiKey", backend.apiKey)
             put("baseUrl", backend.baseUrl)

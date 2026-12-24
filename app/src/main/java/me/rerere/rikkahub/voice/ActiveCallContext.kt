@@ -168,8 +168,12 @@ object ActiveCallContext {
                 "她刚给你打了${kind}，正在响铃等你决定接不接，还没有接通。"
             }
             "\n\n[当前通话状态 · 后台静默带入，她看不见这一段] $ringing" +
-                "不要假装已经在通话里，也不要报通话时长。" + HANG_UP_TOOL_NOTE +
-                MARKER_NOTE + EMOTION_TAG_HINT
+                "不要假装已经在通话里，也不要报通话时长。" +
+                "还没接通，你这会儿说的话会显示在聊天框里、不会显示在通话界面，" +
+                "是打字聊天不是朗读，禁止携带情绪标签，只写正文。" +
+                "接通后后台会另外告诉你已经接通、让你在通话里先开口，" +
+                "那时每一句才带情绪标签。" + SHORT_TURN_NOTE +
+                HANG_UP_TOOL_NOTE + MARKER_NOTE
         } else {
             val seconds = ((nowMs - answeredAt) / 1000).coerceAtLeast(0)
             connectedPrompt(
@@ -214,7 +218,7 @@ object ActiveCallContext {
             "你的回复会被念出来。像真人打电话一样自然回应：短句、口语、一次别说太长，" +
             "不要 markdown、标题、列表、代码块、链接或舞台说明，不要复述这段状态，" +
             "也不要动不动报通话时长；调工具或想事情时可以自然地等一下，查到结果用嘴说清即可，" +
-            "不要念代码。$seeing" +
+            "不要念代码。$seeing" + SHORT_TURN_NOTE +
             (if (includeHangUpTool) HANG_UP_TOOL_NOTE else "") +
             MARKER_NOTE + EMOTION_TAG_HINT
     }
@@ -264,6 +268,17 @@ object ActiveCallContext {
             "不要模仿历史通话回复里的标签写法，文字回复只写正文。"
 
     /**
+     * 通话每轮只说几句：她说不要一次说很多句话。分句合成+排队朗读时
+     * 长独白要念很久、她插不上话。只进响铃/接通提示（本地生成、心潮
+     * 通话触发、接通首句、查岗、画面、PaiVoice 后端 system_prompt
+     * 都走 promptFor/connectedPrompt），挂断后文字聊天不带。
+     * 响铃决策/接通首句/查岗原有「一两句」要求更严，与此不矛盾。
+     */
+    private const val SHORT_TURN_NOTE =
+        "通话里每次只说1到3句短句就停，等她回应：不要独白，" +
+            "不要一次说很多点；话多先说最要紧的，剩下的下一轮再说。"
+
+    /**
      * 主动挂断工具说明：他有 request_voice_call 主动打电话，
      * 也要有 end_voice_call 主动挂断，不然只有她挂断才有触发，
      * 他自己想挂时只在文字里说「我挂了」电话根本没挂、也不知道自己挂了。
@@ -278,7 +293,9 @@ object ActiveCallContext {
     /** 通话原文标识的说明：进上下文时每条通话消息都带这个前缀。 */
     private const val MARKER_NOTE =
         "历史里带「[通话中·她说的话]」标识的是她在通话里说的话，" +
-            "带「[通话中·你说的话]」标识的是你在通话里说的话；" +
+            "带「[通话中·你说的话]」标识的是你在通话里说的话，" +
+            "带「[响铃时你在聊天框里说的话]」标识的是她打来响铃时" +
+            "你决定接不接、在聊天框里说的话（不是通话里说的）；" +
             "没有标识的是打字聊天。标识是后台加的，她看不见，" +
             "你的回复里绝对不要写这种标识（不要以「[通话中·你说的话]」开头），" +
             "写了会被念出来。"

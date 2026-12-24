@@ -6,12 +6,10 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -38,22 +36,53 @@ class XinchaoService : Service() {
 
         // 桥信号统一处理（前台服务与 fallback 共用一份，别复制两遍改漏一处）：
         // 记状态/后端类记录/最近信号，分发给监听者，任一接受才算接受（桥才 ACK）
-        fun handleSignal(signal: XinchaoBridge.BridgeSignal): Boolean {
-            XinchaoStatus.signal()
-            me.rerere.rikkahub.realtime.RealtimeInjection.record(
-                me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND,
-                "心潮", signal.reason, signal.message.take(200)
-            )
-            synchronized(recentSignals) {
-                recentSignals.add(signal)
-                while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0)
-            }
+        // 已分发的 deliveryId：桥注入失败会重试一次，同一条不能重复
+        // 记录/重复触发回复；重复到达直接算已接受（照源码 dedupe）
+        private val handledDeliveryIds = LinkedHashSet<String>()
+        // 旁路记录只做一次：没被接受时桥会重试分发，但不能重复记
+        // 后端记录/最近信号（重试的目的是再触发，不是再记一遍）
+        private val recordedDeliveryIds = LinkedHashSet<String>()
+        // 前台服务桥与 fallback 桥可能同时在跑，同一条信号并发进来时
+        // 必须串行处理，否则两边都查不到 dedupe、重复触发两次回复。
+        // 监听者只做启动协程/排队，不阻塞，这把锁不会卡住桥
+        private val handleLock = Any()
+
+        fun handleSignal(signal: XinchaoBridge.BridgeSignal): Boolean = synchronized(handleLock) {
+            if (signal.deliveryId in handledDeliveryIds) return@synchronized true
+            val firstTime = recordedDeliveryIds.add(signal.deliveryId)
+            while (recordedDeliveryIds.size > 64) recordedDeliveryIds.remove(recordedDeliveryIds.first())
+            // 标签/记录都是旁路：任何一处抛异常都不能挡住信号分发到
+            // 触发回复的监听者（驱力峰值信号丢了就是他不开口）
+            if (firstTime) runCatching {
+                XinchaoStatus.signal()
+                // 只有他自己的信号（self_signal）自带此刻行：先立刻刷新标签，
+                // 再拉一次 context 对齐服务端最新值；小屋留话不改情绪标签
+                if (signal.reason == "self_signal") {
+                    XinchaoStatus.labelFromSignal(signal.message)
+                    XinchaoInjector.refreshLabelAsync()
+                }
+                me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                    me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND,
+                    "心潮", signal.reason, signal.message.take(200)
+                )
+                synchronized(recentSignals) {
+                    recentSignals.add(signal)
+                    while (recentSignals.size > MAX_RECENT) recentSignals.removeAt(0)
+                }
+            }.onFailure { Log.w(TAG, "handleSignal side-effect error: ${it.message}") }
             var accepted = false
             for (listener in signalListeners) {
                 try { if (listener(signal)) accepted = true }
                 catch (e: Exception) { Log.w(TAG, "Signal listener error: ${e.message}") }
             }
-            return accepted
+            // 只有真被接受才记 dedupe：没被接受时桥重试必须能再次分发，
+            // 不能因为记过 id 就假装接受、把信号吞掉
+            if (accepted) {
+                handledDeliveryIds.add(signal.deliveryId)
+                while (handledDeliveryIds.size > 64) handledDeliveryIds.remove(handledDeliveryIds.first())
+            }
+            Log.i(TAG, "signal ${signal.reason} ${signal.deliveryId.take(8)} accepted=$accepted listeners=${signalListeners.size}")
+            accepted
         }
 
         // Fallback: if service can't start, run heartbeat and bridge in a global coroutine

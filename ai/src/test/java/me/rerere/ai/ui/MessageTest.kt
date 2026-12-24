@@ -816,6 +816,24 @@ class MessageTest {
         )
     }
 
+    @Test
+    fun `ringing decision is chat visible with ringing marker not call marker`() {
+        val decision = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("宝宝等我一下，接你")),
+            annotations = listOf(
+                UIMessageAnnotation.VoiceCall(
+                    "call-1", showInChat = true, ringingDecision = true
+                )
+            ),
+        )
+        assertEquals(false, decision.isVoiceCallHidden)
+        assertEquals(
+            "[响铃时你在聊天框里说的话] 宝宝等我一下，接你",
+            decision.withVoiceCallContextMarker().toText(),
+        )
+    }
+
     // ==================== Helper Functions ====================
 
     private fun createTestMessages(count: Int): List<UIMessage> {

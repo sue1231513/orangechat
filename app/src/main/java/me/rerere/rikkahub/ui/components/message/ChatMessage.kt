@@ -55,7 +55,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -88,7 +93,9 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyUIMessage
+import me.rerere.ai.ui.voiceCallSummary
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.CallEnd01
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.PlayCircle
@@ -120,6 +127,8 @@ import me.rerere.rikkahub.utils.openUrl
 import coil3.compose.AsyncImage
 import me.rerere.rikkahub.utils.splitIntoBubbleSegments
 import me.rerere.rikkahub.voice.stripEmotionTags
+import me.rerere.rikkahub.voice.legacyVoiceCallSummaryBubbleSpec
+import me.rerere.rikkahub.voice.voiceCallSummaryBubbleSpec
 import me.rerere.rikkahub.utils.urlDecode
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
@@ -836,6 +845,195 @@ private fun BubbleSurface(
     }
 }
  
+/**
+ * 通话条气泡（像微信）：落在发起方一侧，不再居中灰字。
+ * 他发起在左侧、图标在前；她发起在右侧、文字在前图标在后。
+ * 颜色走系统气泡（自定义气泡色/背景图/圆角/透明度都跟随），
+ * 不用参考图的黑/绿。消息本身仍是 SYSTEM + 标注，上下文不变。
+ */
+@Composable
+fun VoiceCallSummaryBubble(
+    message: UIMessage,
+    assistant: Assistant?,
+    modifier: Modifier = Modifier,
+) {
+    // 带标注走标注判定；旧版本/标注丢失的灰字条按原文推断，同样渲染气泡
+    val spec = message.voiceCallSummary?.let { voiceCallSummaryBubbleSpec(it) }
+        ?: legacyVoiceCallSummaryBubbleSpec(message.toText())
+        ?: return
+    val settings = LocalDisplaySettings.current
+    val bubbleAlpha = 1f - settings.chatBubbleTransparency / 100f
+    val bubbleColor = if (spec.initiatorIsAssistant) {
+        settings.assistantBubbleColor?.let { it.toComposeColor() }
+            ?: MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        settings.userBubbleColor?.let { it.toComposeColor() }
+            ?: MaterialTheme.colorScheme.secondaryContainer
+    }
+    val bubbleImagePath = if (spec.initiatorIsAssistant) {
+        settings.assistantBubbleImagePath
+    } else {
+        settings.userBubbleImagePath
+    }
+    val hasBubbleImage = bubbleImagePath.isNotBlank() && java.io.File(bubbleImagePath).exists()
+    // 文字/图标颜色跟气泡对比：她设了聊天文字色就用她的；
+    // 纯背景图（无遮罩）时气泡底色未知，跟普通消息一样用主题前景色。
+    val contentColor = settings.chatTextColor?.let { it.toComposeColor() }
+        ?: if (hasBubbleImage && !settings.bubbleImageOverlayEnabled) {
+            MaterialTheme.colorScheme.onSurface
+        } else {
+            val luminance = 0.299f * bubbleColor.red +
+                0.587f * bubbleColor.green + 0.114f * bubbleColor.blue
+            if (luminance > 0.5f) Color.Black else Color.White
+        }
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = if (spec.initiatorIsAssistant) Alignment.Start else Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        // 头像/昵称跟普通消息同一套（受显示设置控制），只借角色决定左右
+        if (spec.initiatorIsAssistant) {
+            ChatMessageAssistantAvatar(
+                message = message.copy(role = MessageRole.ASSISTANT),
+                model = null,
+                assistant = assistant,
+                loading = false,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
+            ChatMessageUserAvatar(
+                message = message.copy(role = MessageRole.USER),
+                avatar = settings.userAvatar,
+                nickname = settings.userNickname,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Row(verticalAlignment = Alignment.Top) {
+            if (spec.initiatorIsAssistant) {
+                VoiceCallBubbleTail(
+                    pointingLeft = true,
+                    color = bubbleColor.copy(alpha = bubbleAlpha),
+                    modifier = Modifier.padding(top = 12.dp),
+                )
+            }
+            BubbleSurface(
+                imagePath = bubbleImagePath,
+                cornerRadius = settings.bubbleCornerRadius.dp,
+                color = bubbleColor,
+                overlayEnabled = settings.bubbleImageOverlayEnabled,
+                bubbleAlpha = bubbleAlpha,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (spec.initiatorIsAssistant) {
+                        VoiceCallSummaryIcon(
+                            video = spec.video,
+                            mirrored = false,
+                            color = contentColor,
+                        )
+                    }
+                    Text(
+                        text = spec.label,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontSize = MaterialTheme.typography.bodyLarge.fontSize *
+                                settings.fontSizeRatio,
+                            lineHeight = MaterialTheme.typography.bodyLarge.lineHeight *
+                                settings.fontSizeRatio,
+                        ),
+                        color = contentColor,
+                        maxLines = 1,
+                    )
+                    if (!spec.initiatorIsAssistant) {
+                        VoiceCallSummaryIcon(
+                            video = spec.video,
+                            mirrored = true,
+                            color = contentColor,
+                        )
+                    }
+                }
+            }
+            if (!spec.initiatorIsAssistant) {
+                VoiceCallBubbleTail(
+                    pointingLeft = false,
+                    color = bubbleColor.copy(alpha = bubbleAlpha),
+                    modifier = Modifier.padding(top = 12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceCallBubbleTail(
+    pointingLeft: Boolean,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(width = 7.dp, height = 12.dp)) {
+        val path = Path().apply {
+            if (pointingLeft) {
+                moveTo(size.width, 0f)
+                lineTo(0f, size.height / 2f)
+                lineTo(size.width, size.height)
+            } else {
+                moveTo(0f, 0f)
+                lineTo(size.width, size.height / 2f)
+                lineTo(0f, size.height)
+            }
+            close()
+        }
+        drawPath(path = path, color = color)
+    }
+}
+
+/**
+ * 参考图同款描边图标：视频是圆角矩形 + 右侧梯形镜头，
+ * 她那边镜像（镜头在左）；语音是 HugeIcons 描边听筒，固定大小。
+ */
+@Composable
+private fun VoiceCallSummaryIcon(
+    video: Boolean,
+    mirrored: Boolean,
+    color: Color,
+) {
+    if (video) {
+        Canvas(modifier = Modifier.size(width = 28.dp, height = 20.dp)) {
+            val stroke = Stroke(width = 1.8.dp.toPx(), join = StrokeJoin.Round)
+            val w = size.width
+            val h = size.height
+            fun x(fraction: Float) = if (mirrored) w * (1f - fraction) else w * fraction
+            // 机身圆角矩形
+            val bodyLeft = minOf(x(0.05f), x(0.63f))
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(bodyLeft, h * 0.20f),
+                size = Size(w * 0.58f, h * 0.60f),
+                cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                style = stroke,
+            )
+            // 镜头梯形
+            val lens = Path().apply {
+                moveTo(x(0.68f), h * 0.38f)
+                lineTo(x(0.95f), h * 0.22f)
+                lineTo(x(0.95f), h * 0.78f)
+                lineTo(x(0.68f), h * 0.62f)
+                close()
+            }
+            drawPath(path = lens, color = color, style = stroke)
+        }
+    } else {
+        Icon(
+            imageVector = HugeIcons.CallEnd01,
+            contentDescription = null,
+            tint = color,
+            modifier = Modifier.size(26.dp),
+        )
+    }
+}
+
 @Composable
 @Suppress("UnusedCrossTarget")
 internal fun AudioPlayerBubble(url: String) {

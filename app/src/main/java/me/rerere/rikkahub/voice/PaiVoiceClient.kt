@@ -122,8 +122,11 @@ class PaiVoiceClient(
     // 不能抢在 start 前面被服务端当成无会话消息丢掉。
     @Volatile private var pendingInitialText: String? = null
 
-    private var audioRecord: AudioRecord? = null
-    private var captureJob: Job? = null
+    @Volatile private var audioRecord: AudioRecord? = null
+    @Volatile private var captureJob: Job? = null
+    // 静音与采集/speech_start/end 同一把锁：不让 speech_end 抢在
+    // 静音清缓冲之后发出，把说到一半的半句送去转写
+    private val muteLock = Any()
 
     // 预滚缓冲：没开口时留最近几块，开口瞬间补发，避免吞掉第一个字。
     // 采集线程写、静音/挂断在别的线程清，ArrayDeque 非线程安全，访问都要 synchronized(preRoll)
@@ -262,19 +265,39 @@ class PaiVoiceClient(
 
     // ------------------------------------------------------------------ 对外控制
 
-    fun setMuted(yes: Boolean) {
+    /**
+     * 静音 = 麦克风彻底停录（楠楠 2026-12-24 定版）：
+     * AudioRecord stop+release，不读、不喂 VAD、不推流、不进通话录音、
+     * 电平归零、她的声音不能打断播放。说到一半静音：这半句丢弃——
+     * 不发尾音、不发 speech_end（服务端下一次 speech_start 会清掉
+     * 已收的半段，见 server.py begin_turn），不触发转写/回复。
+     * 解除静音重建采集，预滚从零攒，没有旧缓冲。打字（sendText）、
+     * 对方播放不受影响；查岗计时在 Service 侧照旧。
+     */
+    /** 返回是否成功：解除静音重建采集失败时保持静音，不假装已开麦。 */
+    fun setMuted(yes: Boolean): Boolean = synchronized(muteLock) {
         muted = yes
         if (yes) {
+            speaking = false
+            vad.reset()
             synchronized(preRoll) { preRoll.clear() }
-            if (speaking) {
-                // 说到一半静音：先把攒着的尾音发出去，再收尾，别让服务端一直等
-                speaking = false
-                vad.reset()
-                flushPendingSend()
-                sendJson(JSONObject().put("type", "speech_end"))
-                setMode("thinking")
-            }
+            synchronized(pendingSend) { pendingSend.reset() }
+            releaseCaptureLocked()
+            // 不强改 mode：他思考/说话中静音不能把状态打回 listening
             listener.onLevel(0f)
+            Log.d(TAG, "静音：麦克风已停录")
+            true
+        } else {
+            vad.reset()
+            synchronized(preRoll) { preRoll.clear() }
+            synchronized(pendingSend) { pendingSend.reset() }
+            val ok = if (webSocket != null && !closedByUser) startCaptureLocked() else true
+            if (!ok) {
+                muted = true
+                listener.onLevel(0f)
+            }
+            Log.d(TAG, "解除静音：麦克风恢复采集 ok=" + ok)
+            ok
         }
     }
 
@@ -323,12 +346,15 @@ class PaiVoiceClient(
 
     // ------------------------------------------------------------------ 采集与 VAD
 
+    private fun startCapture(): Boolean = synchronized(muteLock) { startCaptureLocked() }
+
     @SuppressLint("MissingPermission")
-    private fun startCapture() {
-        if (captureJob?.isActive == true) return
+    private fun startCaptureLocked(): Boolean {
+        if (muted) return true // 静音预设：不打开麦克风，解除静音时再建（不算失败）
+        if (captureJob?.isActive == true) return true
         vad.reset()
         vad.listener = object : VadDetector.Listener {
-            override fun onLevel(rms: Float) = listener.onLevel(rms)
+            override fun onLevel(rms: Float) = listener.onLevel(if (muted) 0f else rms)
             override fun onSpeechStart(barge: Boolean) = handleSpeechStart(barge)
             override fun onSpeechEnd() = handleSpeechEnd()
         }
@@ -346,25 +372,25 @@ class PaiVoiceClient(
             )
         } catch (e: Exception) {
             listener.onError("麦克风打不开：${e.message}")
-            return
+            return false
         }
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
             listener.onError("麦克风初始化失败，检查录音权限")
-            return
+            return false
         }
         audioRecord = record
         try {
             record.startRecording()
         } catch (e: Exception) {
             listener.onError("麦克风启动失败：${e.message}")
-            releaseCapture()
-            return
+            releaseCaptureLocked()
+            return false
         }
         if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
             listener.onError("麦克风启动失败，检查录音权限")
-            releaseCapture()
-            return
+            releaseCaptureLocked()
+            return false
         }
 
         captureJob = scope.launch {
@@ -377,17 +403,22 @@ class PaiVoiceClient(
                     break
                 }
                 if (read < 0) {
-                    // 负数是错误码（设备被抢/已释放），继续循环只会空转且界面毫无提示
+                    // 静音/快速切换 release 时旧循环 read 返回错误码是预期内的，
+                    // 旧循环静默退出，不能误报麦克风失败（新循环已在跑）
+                    if (muted || closedByUser || record !== audioRecord) break
+                    // 其余负数是真错误（设备被抢等），继续循环只会空转且界面毫无提示
                     Log.w(TAG, "录音读取错误码: $read")
-                    if (!closedByUser) listener.onError("麦克风读取失败（$read）")
+                    listener.onError("麦克风读取失败（$read）")
                     break
                 }
                 if (read == 0) {
                     delay(10)
                     continue
                 }
-                if (muted) continue
                 val chunk = if (read == CHUNK_SAMPLES) shorts else shorts.copyOf(read)
+                // 与 setMuted 同一把锁：静音后尾巴 chunk 不进录音/VAD/推流
+                synchronized(muteLock) {
+                if (!muted && record === audioRecord) {
                 // 通话录音分流（拷贝一份，shorts 会被下一轮复用）
                 onMicPcm?.invoke(chunk.copyOf())
                 // VAD 永远在听（对方说话时也要听，才能温和打断）；回调里会发 speech_start/end
@@ -412,11 +443,15 @@ class PaiVoiceClient(
                     }
                     synchronized(pendingSend) { pendingSend.reset() }
                 }
+                }
+                }
             }
         }
+        return true
     }
 
-    private fun handleSpeechStart(barge: Boolean) {
+    private fun handleSpeechStart(barge: Boolean) = synchronized(muteLock) {
+        if (muted) return@synchronized // 静音不发 speech_start、不打断
         speaking = true
         if (barge) {
             // 温和打断：本地先停播，再通知服务端取消当前 generation
@@ -432,7 +467,8 @@ class PaiVoiceClient(
         }
     }
 
-    private fun handleSpeechEnd() {
+    private fun handleSpeechEnd() = synchronized(muteLock) {
+        if (muted) return@synchronized // 静音丢弃半句，不发 speech_end
         speaking = false
         flushPendingSend() // 尾音先于 speech_end 发出，否则尾字被截断
         sendJson(JSONObject().put("type", "speech_end"))
@@ -448,7 +484,9 @@ class PaiVoiceClient(
         }
     }
 
-    private fun releaseCapture() {
+    private fun releaseCapture() = synchronized(muteLock) { releaseCaptureLocked() }
+
+    private fun releaseCaptureLocked() {
         captureJob?.cancel()
         captureJob = null
         try {

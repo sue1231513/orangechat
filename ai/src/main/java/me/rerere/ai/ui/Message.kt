@@ -815,7 +815,11 @@ sealed class UIMessageAnnotation {
     @SerialName("voice_call")
     data class VoiceCall(
         val callId: String = "",
-        val showInChat: Boolean = false
+        val showInChat: Boolean = false,
+        // 响铃决策句：她打来、他决定接不接时在聊天框说的话。
+        // 显示在聊天框、不进通话界面字幕/朗读、不带情绪标签；
+        // 进上下文标「响铃时你在聊天框里说的话」，不冒充通话中说的话。
+        val ringingDecision: Boolean = false
     ) : UIMessageAnnotation()
 
     /**
@@ -853,9 +857,13 @@ val UIMessage.isVoiceCallMessage: Boolean
  */
 fun UIMessage.withVoiceCallContextMarker(): UIMessage {
     if (!isVoiceCallMessage) return this
-    val marker = when (role) {
-        MessageRole.USER -> "[通话中·她说的话] "
-        MessageRole.ASSISTANT -> "[通话中·你说的话] "
+    val ringingDecision = annotations.any {
+        it is UIMessageAnnotation.VoiceCall && it.ringingDecision
+    }
+    val marker = when {
+        ringingDecision -> "[响铃时你在聊天框里说的话] "
+        role == MessageRole.USER -> "[通话中·她说的话] "
+        role == MessageRole.ASSISTANT -> "[通话中·你说的话] "
         else -> return this
     }
     var marked = false
@@ -919,8 +927,9 @@ fun UIMessage.voiceCallSummaryContextText(): String? {
         "timeout" -> "，对方长时间不接电话，已自动取消"
         else -> ""
     }
+    val initiator = if (summary.incoming) "，这通电话是你打给她的" else "，这通电话是她打给你的"
     val at = createdAt.toString().replace('T', ' ').take(16)
-    return "[通话记录 · 后台带入，她看不见这一段] $at，$text$ended。" +
+    return "[通话记录 · 后台带入，她看不见这一段] $at，$text$initiator$ended。" +
         (if (summary.endedBy == "user") "对方挂断了你的来电。" else "") +
         "语音/视频通话已结束，请用文字回复，禁止再携带情绪标签。" +
         "刚才那通是" + (if (summary.video) "视频通话" else "语音通话") + "。" +

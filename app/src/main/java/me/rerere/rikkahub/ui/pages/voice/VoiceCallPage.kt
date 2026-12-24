@@ -796,7 +796,11 @@ private fun CameraPreview(
                     lifecycleOwner, cameraSelector, preview, analysis
                 )
                 boundUseCases = listOf(preview, analysis)
-            }.onFailure {
+            }.onFailure { error ->
+                android.util.Log.w(
+                    "VoiceCallPage",
+                    "预览+抽帧双绑失败，退回只预览: " + error.message
+                )
                 // 个别机型不支持预览+分析双绑：退回只预览，取帧走服务拍照回退
                 runCatching {
                     cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview)
@@ -822,36 +826,56 @@ private fun CameraPreview(
 /** ImageAnalysis 的 YUV 帧转 JPEG：缩到长边 720、按传感器方向转正，够视觉模型看。 */
 private fun imageProxyToJpeg(image: ImageProxy): ByteArray? {
     if (image.format != ImageFormat.YUV_420_888) return null
+    // NV21 色度平面要求偶数尺寸，奇数帧直接放弃这一帧
+    val width = image.width - (image.width % 2)
+    val height = image.height - (image.height % 2)
+    if (width <= 0 || height <= 0) return null
+    // NV21 精确尺寸：Y 平面 width*height + VU 交错 width*height/2。
+    // 之前整段拷 Y 平面再因 rowStride != width 放弃整帧：很多机型
+    // rowStride 带填充（>width），帧帧被丢、回退拍照又和预览抢摄像头，
+    // 结果就是预览正常但他永远看不到。现在逐行按 stride 拷。
+    if (image.planes.size < 3) return null
+    val nv21 = ByteArray(width * height * 3 / 2)
     val yPlane = image.planes[0]
+    val yBuffer = yPlane.buffer.duplicate()
+    var offset = 0
+    for (row in 0 until height) {
+        val rowStart = row * yPlane.rowStride
+        if (yPlane.pixelStride == 1) {
+            if (rowStart + width > yBuffer.limit()) return null
+            yBuffer.position(rowStart)
+            yBuffer.get(nv21, offset, width)
+            offset += width
+        } else {
+            // 少数机型 Y 平面 pixelStride > 1，整行拷会把填充当像素
+            for (col in 0 until width) {
+                val index = rowStart + col * yPlane.pixelStride
+                if (index >= yBuffer.limit()) return null
+                nv21[offset++] = yBuffer.get(index)
+            }
+        }
+    }
     val uPlane = image.planes[1]
     val vPlane = image.planes[2]
-    val ySize = yPlane.buffer.remaining()
-    val uSize = uPlane.buffer.remaining()
-    val vSize = vPlane.buffer.remaining()
-    val nv21 = ByteArray(ySize + uSize + vSize)
-    yPlane.buffer.get(nv21, 0, ySize)
-    // NV21 是 VU 交错；平面带 rowStride/pixelStride 时逐行拷，避免花屏
-    val chromaWidth = image.width / 2
-    val chromaHeight = image.height / 2
-    var offset = ySize
+    val chromaWidth = width / 2
+    val chromaHeight = height / 2
     for (row in 0 until chromaHeight) {
         for (col in 0 until chromaWidth) {
             val vIndex = row * vPlane.rowStride + col * vPlane.pixelStride
             val uIndex = row * uPlane.rowStride + col * uPlane.pixelStride
-            if (vIndex >= vSize || uIndex >= uSize) break
+            if (vIndex >= vPlane.buffer.limit() ||
+                uIndex >= uPlane.buffer.limit()
+            ) return null
             nv21[offset++] = vPlane.buffer.get(vIndex)
             nv21[offset++] = uPlane.buffer.get(uIndex)
         }
     }
-    // Y 平面同样可能带 rowStride：上面整段拷在 stride>width 时会错位，
-    // 这种机型直接放弃这一帧，服务拍照回退兜底
-    if (yPlane.rowStride != image.width) return null
-    val yuv = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+    val yuv = YuvImage(nv21, ImageFormat.NV21, width, height, null)
     val out = ByteArrayOutputStream()
-    if (!yuv.compressToJpeg(Rect(0, 0, image.width, image.height), 80, out)) return null
+    if (!yuv.compressToJpeg(Rect(0, 0, width, height), 80, out)) return null
     var jpeg = out.toByteArray()
     val rotation = image.imageInfo.rotationDegrees
-    val longSide = maxOf(image.width, image.height)
+    val longSide = maxOf(width, height)
     if (rotation != 0 || longSide > 720) {
         val bitmap = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
             ?: return jpeg

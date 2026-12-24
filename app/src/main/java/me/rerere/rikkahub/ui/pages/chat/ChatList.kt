@@ -97,6 +97,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.isVoiceCallHidden
 import me.rerere.ai.ui.voiceCallSummary
+import me.rerere.rikkahub.voice.legacyVoiceCallSummaryBubbleSpec
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
@@ -105,6 +106,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.message.ChatMessage
+import me.rerere.rikkahub.ui.components.message.VoiceCallSummaryBubble
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkahub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkahub.ui.components.ui.RabbitLoadingIndicator
@@ -327,8 +329,12 @@ private fun ChatListNormal(
                 items = displayNodes,
                 key = { index, item -> item.id },
             ) { index, node ->
-                if (node.currentMessage.voiceCallSummary != null) {
-                    // 微信式通话条：居中灰色小条，如「语音通话 03:24」。
+                if (node.currentMessage.voiceCallSummary != null ||
+                    (node.currentMessage.role == MessageRole.SYSTEM &&
+                        legacyVoiceCallSummaryBubbleSpec(node.currentMessage.toText()) != null)
+                ) {
+                    // 微信式通话条气泡：落在发起方一侧（他发起左侧图标在前，
+                    // 她发起右侧文字在前），颜色走系统气泡。
                     // 批量选择时同样可勾选删除，不能绕过 ListSelectableItem
                     ListSelectableItem(
                         key = node.id,
@@ -342,22 +348,10 @@ private fun ChatListNormal(
                         selectedKeys = selectedItems,
                         enabled = selecting,
                     ) {
-                        Box(
-                            modifier = Modifier.fillMaxWidth(),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                            ) {
-                                Text(
-                                    text = node.currentMessage.toText().trim(),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                                )
-                            }
-                        }
+                        VoiceCallSummaryBubble(
+                            message = node.currentMessage,
+                            assistant = settings.getAssistantById(conversation.assistantId),
+                        )
                     }
                 } else Column {
                     ListSelectableItem(

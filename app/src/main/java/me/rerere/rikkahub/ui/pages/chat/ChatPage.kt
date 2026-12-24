@@ -44,7 +44,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import me.rerere.rikkahub.xinchao.XinchaoStatus
 import me.rerere.rikkahub.xinchao.XinchaoInjector
 import kotlinx.coroutines.Dispatchers
@@ -65,7 +68,6 @@ import me.rerere.hugeicons.stroke.Voice
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
@@ -649,13 +651,20 @@ private fun TopBar(
         onUpdateTitle(it)
     }
     // 标题下小字：心潮动态（不再显示助手名/模型名）。
-    // 每分钟拉一次此刻状态刷新标签；fetchContext 失败不改状态，
-    // 断连提示靠桥的 disconnected 回调（见 XinchaoStatus）
+    // 聊天页可见时每 15 秒拉一次此刻状态刷新标签（原 60 秒太慢，
+    // 情绪变了她半天看不到）；桥信号/回传成功还会事件驱动立刻刷新。
+    // fetchContext 失败不改状态，断连提示靠桥的 disconnected 回调
     val xinchaoState by XinchaoStatus.state.collectAsStateWithLifecycle()
-    LaunchedEffect(Unit) {
-        while (true) {
-            withContext(Dispatchers.IO) { XinchaoInjector.fetchContext() }
-            delay(60_000)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    // 标签是全局的，不按窗口分：不以 conversation.id 为 key，
+    // 切窗口不会取消又重开轮询、叠出两次并发拉取
+    LaunchedEffect(lifecycleOwner) {
+        // 只在聊天页真正可见（STARTED）时轮询，退后台就停，不耗电不打服务端
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                withContext(Dispatchers.IO) { XinchaoInjector.fetchContext() }
+                delay(15_000)
+            }
         }
     }
 

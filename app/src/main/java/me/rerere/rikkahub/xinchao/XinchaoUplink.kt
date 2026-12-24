@@ -6,7 +6,6 @@ import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -109,10 +108,22 @@ object XinchaoUplink {
                     .post(json.toString().toRequestBody(JSON_TYPE))
                     .build()
                 client.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) { Log.d(TAG, "POST $url -> ${response.code}"); if (url.contains("conversation-event")) XinchaoStatus.uplink() }
+                    if (response.isSuccessful) { Log.d(TAG, "POST $url -> ${response.code}"); if (url.contains("conversation-event")) {
+                        XinchaoStatus.uplink()
+                        // 服务端标注异步结算情绪：隔几秒拉两次，让标签跟上变化，
+                        // 不等聊天页轮询（节流本身照源码不动）
+                        XinchaoInjector.refreshLabelAsync(delayMs = 3_000)
+                        XinchaoInjector.refreshLabelAsync(delayMs = 10_000)
+                    } }
                     else Log.w(TAG, "POST $url -> ${response.code}: ${response.body?.string()?.take(200)}")
                 }
-            } catch (e: IOException) { Log.e(TAG, "POST $url failed: ${e.message}") }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 不只 IOException：baseUrl 配错时 url() 抛 IllegalArgumentException，
+                // 在 SupervisorJob 里没人接会直接崩掉整个应用
+                Log.e(TAG, "POST $url failed: ${e.message}")
+            }
         }
     }
 

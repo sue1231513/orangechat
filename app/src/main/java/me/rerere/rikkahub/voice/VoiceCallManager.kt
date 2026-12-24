@@ -65,14 +65,29 @@ class VoiceCallManager(
     private val CHUNK_SAMPLES = 320  // ~20ms @16kHz
 
     // ========== DEBUG ==========
-    private var debugId = 9900
+    private val debugId = java.util.concurrent.atomic.AtomicInteger(9900)
+    private val debugLastAt = mutableMapOf<String, Long>()
+    @Volatile private var debugChannelReady = false
     private fun debugNotify(title: String, msg: String) {
+        // 调试通知节流：流式回复每个 chunk 都发一条系统通知，
+        // 通知 IPC + 状态栏刷新会抢主线程，通话越久越卡。错误类不节流。
+        // 节流键带消息类别（数字归一）：同标题的 speechStart/speechEnd
+        // 不能互相挤掉，流式 chunk 的同类消息照样被节流。
+        if (!title.contains("ERROR")) {
+            val key = title + "|" + msg.take(32).replace(Regex("[0-9]+"), "#")
+            val now = System.currentTimeMillis()
+            synchronized(debugLastAt) {
+                if (now - (debugLastAt[key] ?: 0L) < 1000L) return
+                debugLastAt[key] = now
+            }
+        }
         try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !debugChannelReady) {
                 nm.createNotificationChannel(
                     NotificationChannel("voice_debug", "Voice Debug", NotificationManager.IMPORTANCE_HIGH)
                 )
+                debugChannelReady = true
             }
             val n = NotificationCompat.Builder(context, "voice_debug")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
@@ -81,7 +96,7 @@ class VoiceCallManager(
                 .setStyle(NotificationCompat.BigTextStyle().bigText(msg))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .build()
-            nm.notify(debugId++, n)
+            nm.notify(debugId.getAndIncrement(), n)
         } catch (e: Exception) { Log.e(TAG, "debugNotify fail: " + e.message) }
     }
 
@@ -166,12 +181,13 @@ class VoiceCallManager(
     private val _state = MutableStateFlow(VoiceCallManagerState())
     val state: StateFlow<VoiceCallManagerState> = _state.asStateFlow()
 
-    private var audioRecord: AudioRecord? = null
+    @Volatile private var audioRecord: AudioRecord? = null
     private var audioStreamJob: Job? = null
     private var asrEventJob: Job? = null
     private var asrReconnectJob: Job? = null
     private var asrReconnectAttempts = 0
     private var currentGeneration = 0
+    @Volatile private var lastLevelAt = 0L
     private val stateLock = Any()
 
     init {
@@ -232,22 +248,34 @@ class VoiceCallManager(
             // 设置 VAD 回调
             vad.listener = object : VadDetector.Listener {
                 override fun onLevel(rms: Float) {
+                    if (_state.value.isMuted) return // 静音电平恒 0，不推 UI
+                    // 电平每 20ms 一块，全量推 UI 是 50 次/秒状态拷贝+重组，
+                    // 通话界面越久越卡；节流到 10 次/秒，波形观感不变。
+                    val now = System.currentTimeMillis()
+                    if (now - lastLevelAt < 100L) return
+                    lastLevelAt = now
                     updateState { it.copy(amplitude = rms) }
                 }
 
                 override fun onSpeechStart(barge: Boolean) {
+                    if (_state.value.isMuted) return // 静音不打断、不进 ASR
                     debugNotify("VAD", "speechStart barge=" + barge.toString())
                     if (barge) {
                         Log.i(TAG, "Barge-in! Stopping playback")
                         flushJob?.cancel(); flushJob = null
                         customTtsState?.stop()
                         synchronized(pendingTtsSentences) { pendingTtsSentences.clear() }
+                        // 旧回复的半句/过滤状态一并清掉，免得新一轮拼上旧尾巴
+                        splitter.reset()
+                        speechFilter.reset()
+                        filterGeneration = -1
                         asr?.clearAudioBuffer()
                     }
                     updateState { it.copy(isListening = true, isSpeaking = false) }
                 }
 
                 override fun onSpeechEnd() {
+                    if (_state.value.isMuted) return // 静音不 commit 半句
                     debugNotify("VAD", "speechEnd -> commitAudioBuffer")
                     asr?.commitAudioBuffer()
                     updateState { it.copy(isListening = true) }
@@ -288,36 +316,18 @@ class VoiceCallManager(
                 }
             }
 
-            // 初始化录音
-            val bufferSize = maxOf(
-                AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT),
-                CHUNK_SAMPLES * 2 * 4
-            )
-            @Suppress("MissingPermission")
-            val record = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT, bufferSize
-            )
-            if (record.state != AudioRecord.STATE_INITIALIZED) {
+            // 初始化录音（静音状态下接通则不打开麦克风，解除静音时再建）
+            val wasMuted = _state.value.isMuted
+            if (!wasMuted && !startAudioRecord()) {
                 // 初始化失败要把刚连上的 ASR 和事件收集一起收掉，不能留半开的通话
-                Log.e(TAG, "AudioRecord init failed")
-                record.release()
                 stopCall()
                 return@withContext
             }
-            record.startRecording()
-            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                Log.e(TAG, "AudioRecord startRecording failed")
-                record.release()
-                stopCall()
-                return@withContext
-            }
-            audioRecord = record
 
             // 开始音频采集循环
             startAudioStreaming()
 
-            updateState { VoiceCallManagerState(isActive = true, isListening = true) }
+            updateState { VoiceCallManagerState(isActive = true, isListening = true, isMuted = wasMuted) }
             debugNotify("CALL STARTED", "Recording + ASR + VAD all running")
             Log.d(TAG, "Voice call started")
 
@@ -459,13 +469,95 @@ class VoiceCallManager(
         if (_state.value.isActive) updateState { it.copy(isThinking = thinking) }
     }
 
-    fun mute(muted: Boolean) {
-        updateState { it.copy(isMuted = muted) }
+    /**
+     * 静音 = 麦克风彻底停录（楠楠 2026-12-24 定版）：
+     * AudioRecord stop+release，系统麦克风指示熄灭；不喂 VAD、不推 ASR、
+     * 不进通话录音、电平归零、她的声音不能打断朗读。
+     * 说到一半静音：这半句丢弃（realtime clear 已推音频；
+     * inference 重启 ASR 任务，旧半句定稿被忽略，不进对话）。
+     * ASR 连接保持（不录音），解除静音重建采集，不用等重连、没有旧缓冲。
+     * 打字、对方朗读不受影响；查岗计时照旧（静音沉默仍算没回话）。
+     */
+    /** 返回是否成功：解除静音重建采集失败时保持静音状态，不假装已开麦。 */
+    fun mute(muted: Boolean): Boolean = synchronized(stateLock) {
         if (muted) {
-            if (vad.isSpeaking) vad.reset()
-            // 说到一半静音：清掉 ASR 已收的半句，免得解除静音后拼到下一句前面
-            asr?.clearAudioBuffer()
+            val midSpeech = vad.isSpeaking
+            // 先置静音再停录：采集循环/VAD 回调与这里同一把锁，
+            // 不会出现静音后尾巴 chunk 又被喂进 VAD/ASR/录音的竞态
+            updateState { it.copy(isMuted = true, amplitude = 0f) }
+            vad.reset()
+            if (midSpeech && asr?.isRealtimeProtocol == false) {
+                // inference 已推的半句撤不回：重启 ASR 任务，旧任务定稿
+                // 被连接代次忽略，半句不进对话；新任务在静音期间连好，
+                // 解除静音不用等。旧标记法会误丢上一句已说完的定稿，
+                // 或定稿不回来时误丢解除静音后的第一句，故不用。
+                asr?.restartSession()
+            } else {
+                asr?.clearAudioBuffer()
+            }
+            stopAudioRecord()
+            debugNotify("MUTE", "mic stopped, ASR not recording")
+            true
+        } else {
+            vad.reset()
+            updateState { it.copy(isMuted = false, amplitude = 0f) }
+            if (_state.value.isActive && audioRecord == null && !startAudioRecord()) {
+                updateState { it.copy(isMuted = true, amplitude = 0f) }
+                debugNotify("MUTE ERROR", "mic restart failed, check record permission")
+                false
+            } else {
+                debugNotify("MUTE", "mic resumed")
+                true
+            }
         }
+    }
+
+    /** 新建并启动 AudioRecord；失败返回 false（不留半开实例）。权限由通话页先拿到。 */
+    @Suppress("MissingPermission")
+    private fun startAudioRecord(): Boolean {
+        if (_state.value.isMuted) return true // 静音期间绝不打开麦克风
+        if (audioRecord != null) return true
+        val bufferSize = maxOf(
+            AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT),
+            CHUNK_SAMPLES * 2 * 4
+        )
+        val record = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT, bufferSize
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "AudioRecord create failed", e)
+            return false
+        }
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            Log.e(TAG, "AudioRecord init failed")
+            record.release()
+            return false
+        }
+        try {
+            record.startRecording()
+        } catch (e: Exception) {
+            Log.e(TAG, "AudioRecord startRecording failed", e)
+            record.release()
+            return false
+        }
+        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            Log.e(TAG, "AudioRecord startRecording failed")
+            record.release()
+            return false
+        }
+        audioRecord = record
+        return true
+    }
+
+    private fun stopAudioRecord() {
+        val record = audioRecord
+        audioRecord = null
+        try {
+            record?.stop()
+            record?.release()
+        } catch (_: Exception) {}
     }
 
     // ========== 音频采集循环 ==========
@@ -496,8 +588,13 @@ class VoiceCallManager(
                 }
 
                 if (read < 0) {
-                    // AudioRecord.read 返回负数是错误码（设备被抢/已释放），
-                    // 继续循环只会空转，退出采集
+                    // 静音 stop+release 时阻塞中的 read 会返回错误码，
+                    // 这是预期内的，不能把采集循环打死（解除静音还要用）
+                    if (_state.value.isMuted || record !== audioRecord) {
+                        delay(50)
+                        continue
+                    }
+                    // 其余负数是真错误（设备被抢等），继续循环只会空转，退出采集
                     Log.e(TAG, "Mic read error code=$read, stop streaming")
                     break
                 }
@@ -505,18 +602,20 @@ class VoiceCallManager(
                     delay(20)
                     continue
                 }
-
                 val chunk = if (read == CHUNK_SAMPLES) buffer else buffer.copyOf(read)
-
-                // 0. 通话录音分流（拷贝一份，buffer 会被下一轮复用）
-                onMicPcm?.invoke(chunk.copyOf())
-
-                // 1. 始终喂 VAD（即使 AI 在说话也喂，VAD 需要跟踪噪声底）
-                vad.onAudioChunk(chunk)
-
-                // 2. 说话中才推给 ASR
-                if (vad.isSpeaking) {
-                    asr?.pushAudio(chunk)
+                // 与 mute() 同一把锁：read 阻塞期间被静音的尾巴 chunk
+                // 在锁内复查，丢弃不进录音/VAD/ASR，不和静音抢跑
+                synchronized(stateLock) {
+                    if (_state.value.isActive && !_state.value.isMuted && record === audioRecord) {
+                        // 0. 通话录音分流（拷贝一份，buffer 会被下一轮复用）
+                        onMicPcm?.invoke(chunk.copyOf())
+                        // 1. 始终喂 VAD（即使 AI 在说话也喂，VAD 需要跟踪噪声底）
+                        vad.onAudioChunk(chunk)
+                        // 2. 说话中才推给 ASR
+                        if (vad.isSpeaking) {
+                            asr?.pushAudio(chunk)
+                        }
+                    }
                 }
             }
         }

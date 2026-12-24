@@ -50,6 +50,18 @@ class ActiveCallContextTest {
     }
 
     @Test
+    fun ringingPromptGoesToChatWithoutEmotionTags() {
+        // 响铃决策句显示在聊天框、不是通话界面朗读：禁标签，
+        // 不带完整标签清单；接通后才每句带标签
+        ActiveCallContext.ringing("conv-1", "call-1", video = false, incoming = false)
+        val prompt = ActiveCallContext.promptFor("conv-1", nowMs = 60_000L)
+        assertTrue(prompt.contains("显示在聊天框里"))
+        assertTrue(prompt.contains("禁止携带情绪标签"))
+        assertTrue(!prompt.contains("每一句话都一定要带英文情绪标签"))
+        assertTrue(!prompt.contains("[whispers]"))
+    }
+
+    @Test
     fun promptHasFullEmotionTagList() {
         ActiveCallContext.answered("conv-1", "call-1", video = false, incoming = false, answeredAtMs = 0L)
         val prompt = ActiveCallContext.promptFor("conv-1", nowMs = 60_000L)
@@ -75,6 +87,35 @@ class ActiveCallContextTest {
         assertTrue(prompt.contains("你已挂断"))
         // 标识绝不输出
         assertTrue(prompt.contains("绝对不要写这种标识"))
+    }
+
+    @Test
+    fun callPromptLimitsEachTurnToFewShortSentences() {
+        // 接通（含 PaiVoice 后端）和响铃都带每轮 1-3 句限制
+        ActiveCallContext.answered("conv-1", "call-1", video = false, incoming = false, answeredAtMs = 0L)
+        val connected = ActiveCallContext.promptFor("conv-1", nowMs = 60_000L)
+        assertTrue(connected.contains("每次只说1到3句短句就停"))
+        assertTrue(connected.contains("不要独白"))
+        assertTrue(
+            ActiveCallContext.connectedPromptForBackend(video = true, incoming = true)
+                .contains("每次只说1到3句短句就停")
+        )
+        ActiveCallContext.ringing("conv-1", "call-2", video = false, incoming = false)
+        assertTrue(
+            ActiveCallContext.promptFor("conv-1", nowMs = 60_000L)
+                .contains("每次只说1到3句短句就停")
+        )
+        // 挂断后文字聊天不带这个限制，只带禁标签
+        ActiveCallContext.clearAll()
+        ActiveCallContext.recordEnded(
+            conversationId = "conv-1",
+            summaryText = "语音通话 01:00",
+            endedBy = "user",
+            answered = true,
+        )
+        val postCall = ActiveCallContext.postCallPromptFor("conv-1", hasRecentVoiceCall = false)
+        assertTrue(!postCall.contains("每次只说1到3句"))
+        assertTrue(postCall.contains("禁止再携带情绪标签"))
     }
 
     @Test
