@@ -264,8 +264,6 @@ class ChatVM(
     }
 
     fun deleteConversation(conversation: Conversation) {
-        // 先取消查岗计时，防已删窗口被查岗复活
-        chatService.cancelIdleCheck(conversation.id)
         viewModelScope.launch {
             conversationRepo.deleteConversation(conversation)
         }
