@@ -198,9 +198,14 @@ sealed class TTSProviderSetting {
         val apiKey: String = "",
         val baseUrl: String = "https://api.elevenlabs.io/v1",
         val voiceId: String = "21m00Tcm4TlvDq8ikWAM",
-        val modelId: String = "eleven_multilingual_v2",
+        val modelId: String = "eleven_v4_turbo",
         val stability: Float = 0.5f,
         val similarityBoost: Float = 0.75f,
+        // v2/v3 的 speed 进 voice_settings；v4 不支持 speed，
+        // 由 TtsController 用本地播放速度实现，两个地方不要叠加。
+        val speed: Float = 1.0f,
+        val style: Float = 0f,
+        val useSpeakerBoost: Boolean = true,
     ) : TTSProviderSetting() {
         override fun copyProvider(
             id: Uuid,

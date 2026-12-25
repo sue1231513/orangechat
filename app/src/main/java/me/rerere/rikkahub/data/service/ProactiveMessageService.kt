@@ -41,6 +41,10 @@ import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.canResumeToolExecution
 import me.rerere.ai.ui.handleMessageChunk
 import me.rerere.ai.ui.limitContext
+import me.rerere.ai.ui.isVoiceCallHidden
+import me.rerere.ai.ui.isVoiceCallMessage
+import me.rerere.ai.ui.voiceCallSummaryContextText
+import me.rerere.ai.ui.withVoiceCallContextMarker
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.TemplateTransformer
@@ -55,6 +59,7 @@ import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
 import me.rerere.rikkahub.data.ai.transformers.transforms
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
+import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.LocalTools
 import me.rerere.rikkahub.data.ai.tools.SystemTools
 import me.rerere.rikkahub.data.ai.tools.createSearchTools
@@ -265,67 +270,8 @@ class ProactiveMessageService : KoinComponent {
             Log.w(TAG, "Failed to get location context", e)
         }
 
-        // App usage
-        try {
-            val appUsageService = AppUsageService(context)
-            val usageResult = appUsageService.getTodayUsageStats()
-            if (usageResult.isSuccess) {
-                val usageStats = usageResult.getOrThrow()
-                if (usageStats.isNotEmpty()) {
-                    sb.appendLine("今日应用使用:")
-                    usageStats.take(5).forEach { stat ->
-                        val minutes = stat.totalTimeInForeground / 60000
-                        if (minutes > 0) {
-                            sb.appendLine("  - ${stat.appName}: ${minutes}分钟")
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to get app usage context", e)
-        }
-
-        // Foreground app
-        try {
-            val appUsageService = AppUsageService(context)
-            val foregroundResult = appUsageService.getForegroundApp()
-            if (foregroundResult.isSuccess) {
-                val foregroundApp = foregroundResult.getOrThrow()
-                if (foregroundApp.isNotBlank()) {
-                    sb.appendLine("当前前台应用: $foregroundApp")
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to get foreground app", e)
-        }
-
-        // 今日通知
-        try {
-            val notifications = me.rerere.rikkahub.data.service.RikkaNotificationListenerService.getTodayNotifications().take(10)
-            if (notifications.isNotEmpty()) {
-                sb.appendLine("今日通知（最近${notifications.size}条）:")
-                notifications.forEach { notif ->
-                    sb.appendLine("  - [${notif.appName}] ${notif.title}: ${notif.content.take(50)}")
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to get notifications", e)
-        }
-
-        // 设备信息（电量、充电状态等）
-        try {
-            val batteryIntent = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
-            if (batteryIntent != null) {
-                val level = batteryIntent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
-                val scale = batteryIntent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
-                val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
-                val status = batteryIntent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
-                val isCharging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING || status == android.os.BatteryManager.BATTERY_STATUS_FULL
-                sb.appendLine("设备电量: ${pct}%${if (isCharging) "（充电中）" else ""}")
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to get battery info", e)
-        }
+        // 定时主动消息不塞动向（动向实时触发是激进模式的事，
+        // 通话中则取消推送改一分钟查岗）；细节他可调 realtime_query 查。
 
         // 健康状态（Gadgetbridge）- 跳过，AI可通过工具自行查询
 
@@ -465,8 +411,22 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 val settings = settingsStore.settingsFlow.first()
                 val proactiveSetting = settings.proactiveMessageSetting
 
-                // 激进模式设备事件触发时，不检查主动消息开关（可独立工作）
-                if (!proactiveSetting.enabled && !isFromDeviceEvent) {
+                // 激进模式与主动消息是两个独立开关，互不误关：
+                // 设备事件只认激进开关，定时触发只认主动开关。
+                if (isFromDeviceEvent) {
+                    if (!proactiveSetting.aggressiveModeEnabled) {
+                        Log.d(TAG, "Aggressive mode off, skip device event")
+                        stopSelf()
+                        return@launch
+                    }
+                    // 打电话期间动向不推：不抢通话生成、不往聊天框发，
+                    // 通话内只走一分钟没回话查岗（见 VoiceCallService）
+                    if (me.rerere.rikkahub.voice.ActiveCallContext.isInCall()) {
+                        Log.d(TAG, "Skip aggressive trigger: voice call in progress")
+                        stopSelf()
+                        return@launch
+                    }
+                } else if (!proactiveSetting.enabled) {
                     stopSelf()
                     return@launch
                 }
@@ -524,6 +484,19 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 conversationId = conversation?.id ?: kotlin.uuid.Uuid.random()
                 val conversationId = conversationId!!
 
+                // 正在通话时不发主动消息：他在电话里说话，聊天框再冒一句
+                // 会串台（无标识、带标签、不朗读）。挂断后下一轮再说。
+                if (me.rerere.rikkahub.voice.ActiveCallContext
+                        .isInCallFor(conversationId.toString())
+                ) {
+                    Log.d(TAG, "Skip proactive: voice call in progress")
+                    ProactiveMessageService.scheduleNext(
+                        this@ProactiveMessageTriggerService, proactiveSetting
+                    )
+                    stopSelf()
+                    return@launch
+                }
+
                 // 持有会话引用，防止生成期间 session 被 idle 清除（finally 块会对应 release）。
                 // 放在 claim 之前：即使 claim 失败提前返回，引用也能在 finally 里被正确释放，保持计数平衡。
                 // 同时把数据库里的完整对话同步到 session，防止流式更新时 conv 是空状态导致覆盖历史。
@@ -562,23 +535,45 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 }
 
                 // 获取历史消息（先过滤掉悬空的工具调用消息，避免 tool_use 结构不完整触发 400）
+                // 激进/主动都要连上当前窗口最近对话上下文：contextMessageSize 设得再小，
+                // 也至少带最近 20 条，免得他凭空开口、和上一句接不上
                 val historyMessages = filterInvalidToolMessages(
                     conversation?.currentMessages?.let {
                         if (assistant.contextMessageSize > 0) {
-                            it.takeLast(assistant.contextMessageSize)
+                            it.takeLast(maxOf(assistant.contextMessageSize, 20))
                         } else it
                     } ?: emptyList()
-                )
+                ).filter { it.voiceCallSummaryContextText() == null }
+                    .map { it.withVoiceCallContextMarker() }
 
                 // 构建系统提示词（包含记忆 + 上下文，都放在最后面避免被网关淹没）
-                val systemPrompt = buildSystemPrompt(assistant, settings, idleMinutes, proactiveSetting.jumpIdleThresholdMinutes, isFromDeviceEvent, if (isFromDeviceEvent) deviceEventContext else contextStr)
+                // 激进模式带简化动向流程（不带原文）；定时主动不塞动向。
+                // 灰字通话条+挂断事实直达系统层：主动/激进直连 provider，
+                // 不走 GenerationHandler，留在历史中间的 SYSTEM 会被丢掉，
+                // 他就不知道对方已挂断、还以为在通话。
+                val callContextBlock = buildString {
+                    conversation?.currentMessages
+                        ?.mapNotNull { it.voiceCallSummaryContextText() }
+                        ?.takeLast(1)
+                        ?.forEach { appendLine(); appendLine(); append(it) }
+                    append(
+                        me.rerere.rikkahub.voice.ActiveCallContext.postCallPromptFor(
+                            conversationId = conversationId.toString(),
+                            hasRecentVoiceCall = conversation?.currentMessages
+                                ?.any {
+                                    it.isVoiceCallMessage || it.voiceCallSummaryContextText() != null
+                                } == true,
+                        )
+                    )
+                }
+                val systemPrompt = buildSystemPrompt(assistant, settings, idleMinutes, proactiveSetting.jumpIdleThresholdMinutes, isFromDeviceEvent, contextStr) + callContextBlock
 
                 // user message 只放简短指令（上下文已在系统提示词中）
                 val userMessage = UIMessage(
                     role = MessageRole.USER,
                     parts = listOf(UIMessagePart.Text(
                         if (isFromDeviceEvent) {
-                            "请根据以上用户动向决定是否发消息。没什么好说的就回复 [PASS]。"
+                            "请根据以上上下文决定是否发消息。没什么好说的就回复 [PASS]。"
                         } else {
                             "请根据以上上下文决定是否发消息。没什么好说的就回复 [PASS] 即可，不要强行找话题。"
                         }
@@ -619,7 +614,7 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 val providerImpl = providerManager.getProviderByType(providerSetting)
 
                 // 构建工具列表（与 ChatService 保持一致）
-                val tools = buildTools(settings, assistant, model)
+                val tools = buildTools(settings, assistant, model, conversationId.toString())
 
                 // 主动消息场景：支持工具调用，但限制最大步数
                 // temperature 不强制默认 0.8f，保持与 GenerationHandler 一致（assistant.temperature 为 null 时不传），
@@ -670,29 +665,60 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 // 解析 [JUMP] 标记（AI总是可以跳转，不需要开关）
                 val rawText = aiMessage.parts.filterIsInstance<UIMessagePart.Text>()
                     .joinToString("\n") { it.text }.trim()
-                val replyText = rawText.replace("\\[JUMP]".toRegex(RegexOption.IGNORE_CASE), "").trim()
+                // 主动消息是打字聊天：情绪标签/通话标识兜底去掉，不落盘显示
+                val replyText = me.rerere.rikkahub.voice.stripEmotionTags(
+                    rawText.replace("\\[JUMP]".toRegex(RegexOption.IGNORE_CASE), "")
+                ).trim()
                 // AI总是可以跳转，不需要allowForceJump开关
                 val shouldJump = hasJumpFlag
 
-                // 若移除了标记，同步更新 session 里 aiMessage 的文本 parts
-                if (rawText != replyText) {
-                    val cleanedAiMessage = aiMessage.copy(
-                        parts = aiMessage.parts.map { part ->
-                            if (part is UIMessagePart.Text) {
-                                UIMessagePart.Text(part.text.replace("\\[JUMP]".toRegex(RegexOption.IGNORE_CASE), "").trim())
-                            } else {
-                                part
-                            }
+                // 激进/主动不显示思考：剥离 Reasoning（设定/世界书不外露）并去掉 [JUMP]，
+                // 两步合并成一次更新——分开写的话后一次会把 Reasoning 又带回来
+                val hasReasoning = aiMessage.parts.any { it is UIMessagePart.Reasoning }
+                if (hasReasoning || rawText != replyText ||
+                    aiMessage.parts.filterIsInstance<UIMessagePart.Text>()
+                        .any {
+                            me.rerere.rikkahub.voice.stripEmotionTags(it.text) != it.text
                         }
+                ) {
+                    val cleanedAiMessage = aiMessage.copy(
+                        parts = aiMessage.parts
+                            .filterNot { it is UIMessagePart.Reasoning }
+                            .map { part ->
+                                if (part is UIMessagePart.Text) {
+                                    UIMessagePart.Text(
+                                        me.rerere.rikkahub.voice.stripEmotionTags(
+                                            part.text.replace(
+                                                "\\[JUMP]".toRegex(RegexOption.IGNORE_CASE), ""
+                                            )
+                                        ).trim()
+                                    )
+                                } else {
+                                    part
+                                }
+                            }
                     )
                     updateOrAppendAiMessage(conversationId, cleanedAiMessage)
                 }
 
                 Log.d(TAG, "Proactive message generated: '${replyText.take(100)}...' (${replyText.length} chars), hasToolCalls=$hasToolCalls, shouldJump=$shouldJump")
 
-                if (replyText.isBlank() || rawText.contains("[PASS]")) {
-                    // AI 选择跳过，移除本次生成的 aiMessage node（基于 id 匹配，不误删历史）
-                    Log.d(ProactiveMessageService.TAG, "AI chose to skip proactive message")
+                // 激进/主动去重：和当前窗口上一条他的回复一模一样就不发（空白差异不算新话），
+                // 按 PASS 同样处理——移除本次 node、不通知、不存外置记忆
+                val lastAssistantText = historyMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
+                    ?.parts?.filterIsInstance<UIMessagePart.Text>()
+                    ?.joinToString("\n") { it.text }?.trim().orEmpty()
+                val isDuplicateReply = replyText.isNotBlank() && lastAssistantText.isNotBlank() &&
+                    replyText.replace(Regex("\\s+"), " ") == lastAssistantText.replace(Regex("\\s+"), " ")
+                // 生成期间开始打电话了：激进回复作废，不往聊天框发、
+                // 不抢通话；通话内只走一分钟查岗
+                val callStartedDuringAggressive = isFromDeviceEvent &&
+                    me.rerere.rikkahub.voice.ActiveCallContext.isInCall()
+                if (replyText.isBlank() || rawText.contains("[PASS]") || isDuplicateReply ||
+                    callStartedDuringAggressive
+                ) {
+                    // AI 选择跳过（或与上一条重复），移除本次生成的 aiMessage node（基于 id 匹配，不误删历史）
+                    Log.d(ProactiveMessageService.TAG, "AI chose to skip proactive message (duplicate=$isDuplicateReply)")
                     val aiId = aiMessage.id
                     val session = chatService.getOrCreateSession(conversationId)
                     session.saveMutex.withLock {
@@ -878,21 +904,17 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
             }
 
             if (isFromDeviceEvent) {
-                // 激进模式设备事件触发的专用提示词 + 设备事件上下文（放在最后面，网关追加内容之后模型最后看到的就是这个）
+                // 激进模式：手机动向实时触发。注入只带简化流程，
+                // 不带聊天原文/通知正文；连当前窗口最近对话，
+                // 让他知道刚聊了什么、不要重复上一句。
                 appendLine()
                 appendLine()
-                appendLine("## ⚠️ 当前触发原因：用户手机动向（设备事件触发）")
-                appendLine("你是因为检测到用户的手机操作动向（切换应用/亮屏锁屏/回桌面）而被触发的。")
-                appendLine("请特别注意：这是设备事件触发，不是定时主动消息。根据用户的手机操作动向来决定是否发消息。")
-                appendLine("绝对不要复述上一轮的对话内容，要发新的话题或新的关心。")
-                appendLine("请根据用户的动向，自然地决定是否主动发一条消息。距离用户上次回复已过去 $idleMinutes 分钟。")
-                appendLine("如果你觉得现在没什么好说的，或者没什么有趣的话题，请只回复 [PASS] 即可。")
-                appendLine("[JUMP] 标记不会展示给用户，仅用于触发屏幕跳转。")
-                // 直接注入设备事件上下文
+                appendLine("## 激进模式触发（手机动向实时带入，后台静默，她看不见这一段）")
                 if (!deviceEventContext.isNullOrBlank()) {
-                    appendLine()
                     appendLine(deviceEventContext)
                 }
+                appendLine("这是她手机上刚发生的变化，不是她说的话，她没有在等你回复。结合当前窗口的最近对话，自然地决定要不要开口；心里有数即可，不要逐条汇报动向，不要说「我看到你打开了/我查了记录」之类监控腔。想知道细节（她打了什么、对方回了什么、通知写了什么）自己调用 realtime_query 工具查，不要凭空猜。")
+                appendLine("没什么好说的就只回复 [PASS]，不要强行找话题，也不要复述上一条。[JUMP] 标记不会展示给她，仅用于触发屏幕跳转。")
             } else {
                 // 常规主动消息：上下文也注入系统提示词最后面（和激进模式一样）
                 appendLine()
@@ -903,7 +925,7 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
                 appendLine("绝对不要复述上一轮的对话内容，要发新的话题或新的关心。")
                 appendLine("如果你觉得现在没什么好说的，或者没什么有趣的话题，请只回复 [PASS] 即可。")
                 appendLine("[JUMP] 标记不会展示给用户，仅用于触发屏幕跳转。")
-                // 注入完整上下文（定位、前台app、app使用、通知、电量、健康等）
+                // 注入精简上下文（时间、定位、当前前台应用；不带通知等显示内容）
                 if (!deviceEventContext.isNullOrBlank()) {
                     appendLine()
                     appendLine(deviceEventContext)
@@ -991,10 +1013,20 @@ class ProactiveMessageTriggerService : android.app.Service(), KoinComponent {
      * 只加载系统工具 + 本地工具 + MCP 工具 + 插件工具，不加载搜索/Skill 工具，
      * 避免工具过多导致请求体过大触发 API 400。
      */
-    private suspend fun buildTools(settings: Settings, assistant: Assistant, model: Model): List<Tool> {
+    private suspend fun buildTools(
+        settings: Settings,
+        assistant: Assistant,
+        model: Model,
+        conversationId: String,
+    ): List<Tool> {
         return buildList {
-            // 本地工具（助手已启用的）
-            addAll(localTools.getTools(assistant.localTools))
+            // 本地工具（助手已启用的；通话工具绑本窗口）
+            addAll(localTools.getTools(assistant.localTools, conversationId))
+            // 激进模式注入只有简化动向，细节靠他自己查：realtime_query
+            // 常驻可用，不受「实时查询」开关影响（开关管的是平时聊天）
+            if (none { it.name == "realtime_query" }) {
+                add(localTools.realtimeQueryTool)
+            }
 
             // 系统工具（位置、通知、日历、闹钟、相机）
             val systemToolsOptions = settings.systemToolsSetting.getEnabledOptions()

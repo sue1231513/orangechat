@@ -41,6 +41,8 @@ import me.rerere.rikkahub.data.service.DeviceEventTrackingService
 import me.rerere.rikkahub.data.service.ProactiveMessageService
 import me.rerere.rikkahub.data.service.SupabaseSyncService
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.xinchao.XinchaoConfig
+import me.rerere.rikkahub.xinchao.XinchaoService
 import me.rerere.rikkahub.service.WebServerService
 import me.rerere.rikkahub.utils.CrashHandler
 import me.rerere.rikkahub.utils.DatabaseUtil
@@ -60,6 +62,7 @@ const val MUSIC_PLAYER_NOTIFICATION_CHANNEL_ID = "music_player"
 const val DEVICE_EVENT_NOTIFICATION_CHANNEL_ID = "device_event_tracking"
 const val VOICE_CALL_NOTIFICATION_CHANNEL_ID = "voice_call"
 const val ANNOUNCEMENT_NOTIFICATION_CHANNEL_ID = "announcement"
+const val WORKFLOW_NOTIFICATION_CHANNEL_ID = "workflow"
 
 class RikkaHubApp : Application() {
     companion object {
@@ -138,10 +141,27 @@ class RikkaHubApp : Application() {
         // Diary summary is now generated entirely by Supabase Edge Function.
         // App no longer schedules local diary summary alarms.
 
+        // Start Xinchao dynamic mind
+        startXinchaoIfEnabled()
+
         // Increment launch count
         incrementLaunchCount()
 
         // Composer.setDiagnosticStackTraceMode(ComposeStackTraceMode.Auto)
+    }
+
+    private fun startXinchaoIfEnabled() {
+        // 实时记录先初始化：心潮配置抛异常也不能让记录全丢
+        runCatching { me.rerere.rikkahub.realtime.RealtimeInjection.init(this) }
+        try {
+            XinchaoConfig.init(this)
+            if (XinchaoConfig.enabled) {
+                XinchaoService.start(this)
+                Log.i(TAG, "Xinchao service started")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start Xinchao", e)
+        }
     }
 
     private fun incrementLaunchCount() {
@@ -286,7 +306,7 @@ class RikkaHubApp : Application() {
                 CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
                 NotificationManagerCompat.IMPORTANCE_HIGH
             )
-            .setName(getString(R.string.notification_channel_chat_completed))
+            .setName("daddy的话")
             .setVibrationEnabled(true)
             .build()
         notificationManager.createNotificationChannel(chatCompletedChannel)
@@ -343,10 +363,18 @@ class RikkaHubApp : Application() {
 
         val announcementChannel = NotificationChannelCompat
             .Builder(ANNOUNCEMENT_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
-            .setName("公告")
+            .setName("系统通知")
             .setVibrationEnabled(true)
             .build()
         notificationManager.createNotificationChannel(announcementChannel)
+
+        val workflowChannel = NotificationChannelCompat
+            .Builder(WORKFLOW_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_DEFAULT)
+            .setName("工作流提醒")
+            .setVibrationEnabled(true)
+            .build()
+        notificationManager.createNotificationChannel(workflowChannel)
+
     }
 
     override fun onTerminate() {

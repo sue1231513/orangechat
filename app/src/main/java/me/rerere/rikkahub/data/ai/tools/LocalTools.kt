@@ -124,6 +124,15 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("ssh")
     data object Ssh : LocalToolOption()
+
+    /**
+     * 实时查询（主动线）。楠楠在系统工具栏打开这个开关，Eli 才有 realtime_query 工具：
+     * 自己查「上次结束对话到现在」她手机上的记录（聊天内容/软件开关/系统通知/后端服务）。
+     * 查询与后台记录、静默注入是并行线，互不影响。
+     */
+    @Serializable
+    @SerialName("realtime_query")
+    data object RealtimeQuery : LocalToolOption()
 }
  
 class LocalTools(
@@ -403,7 +412,7 @@ class LocalTools(
             Use this when a voice conversation would be more natural than text — for example
             when the topic is emotional, complex, or the user seems to want real-time back-and-forth.
             Do NOT overuse this; typically at most once per conversation unless the user asks.
-            The tool returns whether the call was successfully requested (does not indicate whether the user answered).
+            You MUST provide reason: write what you want to say / why you are calling, in your own words; it is shown on the incoming-call screen. The tool returns whether the call was successfully requested (does not indicate whether the user answered).
         """.trimIndent().replace("\n", " "),
         parameters = {
             InputSchema.Obj(
@@ -412,14 +421,18 @@ class LocalTools(
                         put("type", "string")
                         put(
                             "description",
-                            "A short reason why a voice call is being initiated now (shown briefly to the user). Optional."
+                            "REQUIRED. What you want to say on this call / why you are calling now, written by you in your own words, as if speaking to her (e.g. \"宝宝，我想听听你的声音\"). This exact text is shown on the incoming-call screen instead of a generic calling message, so make it personal and specific to this call. Must not be empty."
                         )
                     })
+                    put("video", buildJsonObject {
+                        put("type", "boolean")
+                        put("description", "True for a video call, false (default) for voice only.")
+                    })
                 },
-                required = emptyList()
+                required = listOf("reason")
             )
         },
-        execute = {
+        execute = { args ->
             // 单通话守卫: 已有通话进行中就不重复发起
             val active = VoiceCallService.activeConversationId.value
             if (active != null) {
@@ -429,7 +442,22 @@ class LocalTools(
                 }
                 return@Tool listOf(UIMessagePart.Text(payload.toString()))
             }
-            eventBus.emit(AppEvent.RequestVoiceCall(conversationId))
+            val params = args.jsonObject
+            val reason = params["reason"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (reason.isBlank()) {
+                val payload = buildJsonObject {
+                    put("success", false)
+                    put("error", "reason is required: write what you want to say on this call / why you are calling, in your own words; it will be shown on the incoming-call screen")
+                }
+                return@Tool listOf(UIMessagePart.Text(payload.toString()))
+            }
+            eventBus.emit(
+                AppEvent.RequestVoiceCall(
+                    conversationId = conversationId,
+                    reason = reason,
+                    video = params["video"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
+                )
+            )
             val payload = buildJsonObject {
                 put("success", true)
             }
@@ -532,6 +560,67 @@ class LocalTools(
         )
     }
  
+
+    val realtimeQueryTool by lazy {
+        Tool(
+            name = "realtime_query",
+            description = """
+                查询楠楠手机上「上次结束对话到现在」发生的记录。激进模式
+                开着时动向会实时以简化流程带给你，细节靠这个工具查；
+                打电话期间动向不推，她一分钟没回话时后台会触发你查岗，
+                那时必须先调用这个工具看她在干什么。
+                平时只有你确实需要细节时才自己查。记录分四类：
+                聊天内容（她在别的软件打了什么、对方回了什么，带软件名和窗口标题即发给谁）、
+                软件开关（她点开/切换了哪些软件，带时间）、
+                系统通知（谁给她发了什么通知）、
+                后端服务（心潮等后端服务的消息）。
+                什么时候查：她隔了很久回来、你想知道她刚才在干什么时；
+                她提到别的软件/别的人/刚收到的消息而你不清楚时；
+                你主动想找她、想自然地接上她近况时。
+                什么时候不要查：正在热聊且话题与她近况无关时不要打断去查；
+                不要为了查而查，更不要查完逐条汇报——查完心里有数即可，
+                自然地体现在话里即可，不要说「我查了你的记录」。
+                参数 since_minutes：往前查多少分钟。估算上次结束对话距今多久就填多久，
+                不确定就填 180。返回按小类分组、带时间的记录文字；没有记录时返回空说明。
+            """.trimIndent().replace("\n", " "),
+            parameters = {
+                InputSchema.Obj(
+                    properties = buildJsonObject {
+                        put("since_minutes", buildJsonObject {
+                            put("type", "integer")
+                            put("description", "往前查多少分钟（从上次结束对话到现在）；不确定填 180")
+                        })
+                    },
+                    required = listOf("since_minutes")
+                )
+            },
+            execute = {
+                val minutes = it.jsonObject["since_minutes"]?.jsonPrimitive?.contentOrNull
+                    ?.toLongOrNull()?.coerceIn(1, 60 * 24 * 7) ?: 180L
+                val since = System.currentTimeMillis() - minutes * 60_000L
+                // 按小类限额再合并：聊天快照再多也不能把通知/软件开关挤出结果
+                // 先按时间范围全取再分小类限额：快照洪水不能在分组前
+                // 把通知/软件开关截掉（文件本身最多 2000 条）
+                val all = me.rerere.rikkahub.realtime.RealtimeInjection.query(since, limit = 2000)
+                val records = all.groupBy { it.category }.flatMap { (cat, items) ->
+                    items.takeLast(
+                        when (cat) {
+                            me.rerere.rikkahub.realtime.RealtimeInjection.Category.CHAT -> 6
+                            me.rerere.rikkahub.realtime.RealtimeInjection.Category.NOTIFICATION -> 3
+                            me.rerere.rikkahub.realtime.RealtimeInjection.Category.APP_SWITCH -> 3
+                            me.rerere.rikkahub.realtime.RealtimeInjection.Category.BACKEND -> 2
+                        }
+                    )
+                }.sortedBy { it.atMs }
+                val body = me.rerere.rikkahub.realtime.RealtimeInjection.format(records, maxTextChars = 120)
+                listOf(UIMessagePart.Text(
+                    if (body.isBlank()) "这段时间没有记录（无障碍/通知监听可能未开启，或她没动手机）。"
+                    else body
+                ))
+            }
+        )
+    }
+
     fun getTools(
         options: List<LocalToolOption>,
         conversationId: String? = null,
@@ -587,8 +676,12 @@ class LocalTools(
         if (options.contains(LocalToolOption.Tts)) {
             tools.add(ttsTool)
         }
-        if (options.contains(LocalToolOption.RequestVoiceCall) && conversationId != null) {
+        // AI 主动打电话/挂电话：默认可用（聊天和通话期间都能调），不再靠开关。
+        // 通话中任何一轮生成他想挂都能调，不会只有她挂断才有触发。
+        if (conversationId != null) {
             tools.add(createRequestVoiceCallTool(conversationId))
+            // 挂断工具绑窗口注册：没窗口上下文的生成不给，防误挂别人的通话
+            tools.add(createEndVoiceCallTool(context, conversationId))
         }
         if (options.contains(LocalToolOption.AskUser)) {
             tools.add(askUserTool)
@@ -615,6 +708,9 @@ class LocalTools(
             tools.add(me.rerere.rikkahub.data.ai.tools.local.scrollTool(invocationContext))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.globalActionTool(invocationContext))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.takeScreenshotTool(context))
+        }
+        if (options.contains(LocalToolOption.RealtimeQuery)) {
+            tools.add(realtimeQueryTool)
         }
         if (options.contains(LocalToolOption.Ssh)) {
             tools.add(me.rerere.rikkahub.data.ai.tools.local.sshExecTool(context))

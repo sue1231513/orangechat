@@ -47,6 +47,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Call02
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.hugeicons.stroke.Files02
 import me.rerere.hugeicons.stroke.Image02
@@ -90,6 +91,9 @@ internal fun FilesPicker(
     onPickVideo: () -> Unit,
     onPickAudio: () -> Unit,
     onPickFile: () -> Unit,
+    // PaiVoice 通话入口（聊天页「+」）：语音通话 / 视频通话；null 时不显示
+    onVoiceCall: (() -> Unit)? = null,
+    onVideoCall: (() -> Unit)? = null,
 ) {
     // settings 仍保留给 InjectionQuickConfigSheet -> ExtensionSelector 使用（它需要完整 Settings）
     val settings = LocalSettings.current
@@ -119,6 +123,26 @@ internal fun FilesPicker(
             }
 
             FilePickButton(onClick = onPickFile)
+
+            if (onVoiceCall != null) {
+                BigIconTextButton(icon = {
+                    Icon(HugeIcons.Call02, null)
+                }, text = {
+                    Text("语音通话")
+                }) {
+                    onVoiceCall()
+                }
+            }
+
+            if (onVideoCall != null) {
+                BigIconTextButton(icon = {
+                    Icon(HugeIcons.Video01, null)
+                }, text = {
+                    Text("视频通话")
+                }) {
+                    onVideoCall()
+                }
+            }
         }
 
         HorizontalDivider(

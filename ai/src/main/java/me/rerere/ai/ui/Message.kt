@@ -488,6 +488,17 @@ sealed class UIMessagePart {
             )
         }
     }
+
+    @Serializable
+    @SerialName("web_embed")
+    data class WebEmbed(
+        val url: String,
+        val title: String? = null,
+        val description: String? = null,
+        val thumbnail: String? = null,
+        val domain: String? = null,
+        override var metadata: JsonObject? = null
+    ) : UIMessagePart()
 }
 
 /**
@@ -524,6 +535,7 @@ fun List<UIMessagePart>.toSortedMessageParts(): List<UIMessagePart> {
             is UIMessagePart.Audio -> 1
             is UIMessagePart.VoiceMessage -> 1
             is UIMessagePart.Document -> 1
+            is UIMessagePart.WebEmbed -> 0
         }
     }
 }
@@ -791,7 +803,157 @@ sealed class UIMessageAnnotation {
         val title: String,
         val url: String
     ) : UIMessageAnnotation()
+
+    /**
+     * 通话期间产生的消息（她说的话 + AI 回复原文）。
+     * 仍在同一窗口会话里：进上下文、进 Supabase/Serein 原文记录、能调工具；
+     * 默认聊天框不显示，只在通话界面字幕和通话记录里看。
+     * [showInChat]=true 只给接通后他先开口那句：通话字幕照常显示/朗读，
+     * 聊天框里也留这一句（显示时去掉情绪标签），不让她接通后两边都看不到回复。
+     */
+    @Serializable
+    @SerialName("voice_call")
+    data class VoiceCall(
+        val callId: String = "",
+        val showInChat: Boolean = false,
+        // 响铃决策句：她打来、他决定接不接时在聊天框说的话。
+        // 显示在聊天框、不进通话界面字幕/朗读、不带情绪标签；
+        // 进上下文标「响铃时你在聊天框里说的话」，不冒充通话中说的话。
+        val ringingDecision: Boolean = false
+    ) : UIMessageAnnotation()
+
+    /**
+     * 挂断后留在聊天框的通话条（像微信）：通话时长 / 已拒绝 / 已取消。
+     * endedBy: user=楠楠挂的，assistant=AI 挂的，disconnect=断线，timeout=超时未接。
+     */
+    @Serializable
+    @SerialName("voice_call_summary")
+    data class VoiceCallSummary(
+        val durationSeconds: Long = 0,
+        val video: Boolean = false,
+        val incoming: Boolean = false,
+        val endedBy: String = "user",
+        // 是否接通过：接通不到 1 秒 durationSeconds 也是 0，不能误判成拒接
+        val answered: Boolean = false
+    ) : UIMessageAnnotation()
 }
+
+/** 通话原文消息：聊天框隐藏，上下文/记忆原文照常保留。 */
+val UIMessage.isVoiceCallHidden: Boolean
+    get() = annotations.any {
+        it is UIMessageAnnotation.VoiceCall && !it.showInChat
+    }
+
+/** 通话原文（含接通首句这种聊天框也显示的）：进上下文都要带通话标识。 */
+val UIMessage.isVoiceCallMessage: Boolean
+    get() = annotations.any { it is UIMessageAnnotation.VoiceCall }
+
+/**
+ * 进模型上下文时给通话原文加标识：她的话标「通话中·她说的话」，
+ * AI 的话标「通话中·你说的话」，让他分清哪些是通话里说的、
+ * 哪些是打字聊的（情绪标签也只出现在带标识的通话回复里）。
+ * 只改发给模型的那一份，落盘原文、记忆库、通话记录都不动。
+ * 不是通话消息、或没有文本 part 时原样返回。
+ */
+fun UIMessage.withVoiceCallContextMarker(): UIMessage {
+    if (!isVoiceCallMessage) return this
+    val ringingDecision = annotations.any {
+        it is UIMessageAnnotation.VoiceCall && it.ringingDecision
+    }
+    val marker = when {
+        ringingDecision -> "[响铃时你在聊天框里说的话] "
+        role == MessageRole.USER -> "[通话中·她说的话] "
+        role == MessageRole.ASSISTANT -> "[通话中·你说的话] "
+        else -> return this
+    }
+    var marked = false
+    val newParts = parts.map { part ->
+        if (!marked && part is UIMessagePart.Text && part.text.isNotBlank()) {
+            marked = true
+            // 已经带过标识就不重复加（同一份历史可能被多条路径处理）
+            if (part.text.startsWith(marker.trim())) part
+            else part.copy(text = marker + part.text)
+        } else {
+            part
+        }
+    }
+    // 只有工具 part、没有文本的通话消息也要带标识，补一段标识文本
+    return if (marked) copy(parts = newParts)
+    else copy(parts = listOf(UIMessagePart.Text(marker.trim())) + parts)
+}
+
+val UIMessage.voiceCallSummary: UIMessageAnnotation.VoiceCallSummary?
+    get() = annotations.filterIsInstance<UIMessageAnnotation.VoiceCallSummary>().firstOrNull()
+
+/**
+ * 通话条（灰字时长/已拒绝/已取消）给 AI 看的上下文说法。
+ * 聊天框里只显示原文（如「语音通话 03:24」）；进上下文时补清这是
+ * 一通电话的记录、谁挂的，免得 AI 把它当成她新说的话或看不懂。
+ * 不是通话条返回 null。
+ */
+fun UIMessage.voiceCallSummaryContextText(): String? {
+    val summary = voiceCallSummary
+    if (summary == null) {
+        // 兜底：旧版本/标注丢失的灰字条只剩 SYSTEM 原文（如「语音通话 03:24」），
+        // 严格按整条文本匹配识别，照样进顶层系统层，不让它留在历史中间被中转丢掉。
+        if (role != MessageRole.SYSTEM) return null
+        val text = toText().trim()
+        val isSummaryText = Regex(
+            "^(语音通话|视频通话)(\\s+(\\d+:\\d{2}(:\\d{2})?|对方已拒绝|对方已取消|已拒绝|已取消|连接已断开))?$"
+        ).matches(text)
+        if (!isSummaryText) return null
+        val at = createdAt.toString().replace('T', ' ').take(16)
+        return "[通话记录 · 后台带入，她看不见这一段] $at，$text。" +
+            "对方挂断了你的来电或这通电话已经结束了。语音/视频通话已结束，请用文字回复，禁止再携带情绪标签。" +
+            "现在不在通话中，不要假装还在打电话。" +
+            "这是你们之间一通电话的记录，不是她新说的话；不要复述这条记录本身。"
+    }
+    val text = toText().trim().ifBlank {
+        (if (summary.video) "视频通话" else "语音通话") +
+            if (summary.durationSeconds > 0) " ${summary.durationSeconds}秒" else ""
+    }
+    val ended = when (summary.endedBy) {
+        "user" -> when {
+            summary.answered || summary.durationSeconds > 0 -> "，她挂断的"
+            summary.incoming -> "，她挂断拒接了"
+            else -> "，她打来后在你接听前挂断取消了"
+        }
+        "assistant" -> when {
+            summary.answered || summary.durationSeconds > 0 -> "，你挂断的"
+            summary.incoming -> "，你取消了"
+            else -> "，你没有接"
+        }
+        "disconnect" -> "，连接断开结束的"
+        "timeout" -> "，对方长时间不接电话，已自动取消"
+        else -> ""
+    }
+    val initiator = if (summary.incoming) "，这通电话是你打给她的" else "，这通电话是她打给你的"
+    val at = createdAt.toString().replace('T', ' ').take(16)
+    return "[通话记录 · 后台带入，她看不见这一段] $at，$text$initiator$ended。" +
+        (if (summary.endedBy == "user") "对方挂断了你的来电。" else "") +
+        "语音/视频通话已结束，请用文字回复，禁止再携带情绪标签。" +
+        "刚才那通是" + (if (summary.video) "视频通话" else "语音通话") + "。" +
+        "现在不在通话中，不要假装还在打电话。" +
+        "这是你们之间一通电话的记录，不是她新说的话；不要复述这条记录本身。"
+}
+
+/**
+ * 把消息列表里全部 SYSTEM 消息合并成一段系统上下文。
+ *
+ * Claude/Gemini/Responses 的 system 字段只有一个，旧写法只取第一条 SYSTEM，
+ * 历史中间的通话条（SYSTEM 角色）会被直接丢掉，AI 根本看不到通话时长。
+ * 这里按顺序合并全部 SYSTEM，通话条换成 [voiceCallSummaryContextText] 的说法。
+ */
+fun List<UIMessage>.systemContextText(): String =
+    filter { it.role == MessageRole.SYSTEM }
+        .mapNotNull { message ->
+            message.voiceCallSummaryContextText()
+                ?: message.parts.filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("\n") { it.text }
+                    .trim()
+                    .takeIf { it.isNotBlank() }
+        }
+        .joinToString("\n\n")
 
 @Serializable
 data class MessageChunk(

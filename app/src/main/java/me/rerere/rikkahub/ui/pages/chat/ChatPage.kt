@@ -11,6 +11,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
@@ -18,7 +19,6 @@ import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
@@ -44,8 +44,15 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import me.rerere.rikkahub.xinchao.XinchaoStatus
+import me.rerere.rikkahub.xinchao.XinchaoInjector
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
 import com.dokar.sonner.ToastType
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
@@ -61,15 +68,15 @@ import me.rerere.hugeicons.stroke.Voice
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getAssistantById
-import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.VoiceCallService
 import me.rerere.rikkahub.ui.components.ai.ChatInput
+import me.rerere.rikkahub.ui.components.message.ChatEmbeddedWebView
+import me.rerere.rikkahub.ui.components.message.LocalEmbedWebView
+import androidx.compose.runtime.CompositionLocalProvider
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Navigator
@@ -202,7 +209,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, au
         }
 
         else -> {
+            // Track split-screen state to disable drawer gesture
+            var splitScreenActive by rememberSaveable { mutableStateOf(false) }
             ModalNavigationDrawer(
+                gesturesEnabled = !splitScreenActive,
                 drawerState = drawerState,
                 drawerContent = {
                     ChatDrawerContent(
@@ -230,6 +240,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, au
                     errors = errors,
                     onDismissError = { vm.dismissError(it) },
                     onClearAllErrors = { vm.clearAllErrors() },
+                    onSplitScreenChanged = { splitScreenActive = it },
                 )
             }
             BackHandler(drawerState.isOpen) {
@@ -257,23 +268,116 @@ private fun ChatPageContent(
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
+    onSplitScreenChanged: (Boolean) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val hazeState = rememberHazeState()
 
+    // Fullscreen WebView state
+    var embedWebViewUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    val embedWebViewVisible = embedWebViewUrl != null
+    var embeddedWebView by androidx.compose.runtime.remember { mutableStateOf<android.webkit.WebView?>(null) }
+
+    // Disable drawer gesture when WebView is open
+    androidx.compose.runtime.LaunchedEffect(embedWebViewVisible) {
+        onSplitScreenChanged(embedWebViewVisible)
+    }
+
+    // Bridge: 1s debounce, direct send
+    val bridgeDebounceJob = androidx.compose.runtime.remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val bridgePromptSent = androidx.compose.runtime.remember { mutableStateOf(false) }
+    val executedWebActions = androidx.compose.runtime.remember { mutableSetOf<String>() }
+
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
+    // Reverse channel: intercept [WebAction]{...}[/WebAction] from AI responses (only after generation completes)
+    val lastMsg = conversation.currentMessages.lastOrNull()
+    val reverseCtx = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.LaunchedEffect(lastMsg?.id, loadingJob) {
+        if (loadingJob != null) return@LaunchedEffect  // still generating, wait
+        val wv = embeddedWebView
+        if (lastMsg != null && lastMsg.role == me.rerere.ai.core.MessageRole.ASSISTANT) {
+            val textParts = lastMsg.parts.filterIsInstance<UIMessagePart.Text>()
+            val fullText = textParts.joinToString("") { it.text }
+            if (wv != null) {
+                // Handle [WebAction] - AI executes JS on web page
+                if (fullText.contains("[WebAction]")) {
+                    val regex = Regex("""\[WebAction](.*?)\[/WebAction]""", RegexOption.DOT_MATCHES_ALL)
+                    regex.findAll(fullText).forEach { match ->
+                        val actionJson = match.groupValues[1].trim()
+                        if (!executedWebActions.contains(actionJson)) {
+                            executedWebActions.add(actionJson)
+                            val encoded = android.util.Base64.encodeToString(actionJson.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                            val js = "try { window.ElianExecute(window.ElianB64('$encoded')); } catch(e) { console.error('ElianExecute error', e); }"
+                            wv.handler.post { wv.evaluateJavascript(js, null) }
+                            // Show description as blue toast on webpage
+                            val desc = Regex(""""description"\s*:\s*"([^"]*)"""").find(actionJson)?.groupValues?.get(1)
+                            if (!desc.isNullOrBlank()) {
+                                val descEncoded = android.util.Base64.encodeToString(desc.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                                wv.handler.post { wv.evaluateJavascript("try { window.ElianToast(window.ElianB64('$descEncoded'), 'ai'); } catch(e) {}", null) }
+                            }
+                        }
+                    }
+                }
+                // Handle [WebQuery] - AI requests page state
+                if (fullText.contains("[WebQuery]")) {
+                    val qRegex = Regex("""\[WebQuery](.*?)\[/WebQuery]""", RegexOption.DOT_MATCHES_ALL)
+                    qRegex.findAll(fullText).forEach { match ->
+                        val queryId = match.groupValues[1].trim()
+                        if (!executedWebActions.contains("query_$queryId")) {
+                            executedWebActions.add("query_$queryId")
+                            wv.handler.post { wv.evaluateJavascript("try { window.ElianQueryState(); } catch(e) {}", null) }
+                        }
+                    }
+                }
+                // Auto-bubble: show AI plain text on webpage when WebView is open
+                val plainText = fullText
+                    .replace(Regex("""\[WebAction].*?\[/WebAction]""", RegexOption.DOT_MATCHES_ALL), "")
+                    .replace(Regex("""\[WebQuery].*?\[/WebQuery]""", RegexOption.DOT_MATCHES_ALL), "")
+                    .replace(Regex("""\[WebEmbed].*""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+                    .replace(Regex("""\[WebBridge]\n?""", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                if (plainText.isNotBlank() && !executedWebActions.contains("bubble_${lastMsg.id}")) {
+                    executedWebActions.add("bubble_${lastMsg.id}")
+                    val encoded = android.util.Base64.encodeToString(plainText.take(200).toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                    wv.handler.post {
+                        wv.evaluateJavascript(
+                            "try { window.ElianShowBubble(window.ElianB64('$encoded'), 'ai'); } catch(e) {}",
+                            null
+                        )
+                    }
+                }
+                // Show 【description】 as blue toast on webpage
+                val descRegex = Regex("\u3010([^\u3011]+)\u3011")
+                descRegex.findAll(fullText).forEach { match ->
+                    val descText = match.groupValues[1]
+                    val descKey = "desc_${lastMsg.id}_${descText.hashCode()}"
+                    if (!executedWebActions.contains(descKey)) {
+                        executedWebActions.add(descKey)
+                        val descEncoded = android.util.Base64.encodeToString(descText.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                        wv.handler.post {
+                            wv.evaluateJavascript("try { window.ElianToast(window.ElianB64('$descEncoded'), 'ai'); } catch(e) {}", null)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CompositionLocalProvider(
+        LocalEmbedWebView provides { url -> embedWebViewUrl = url }
+    ) {
     Surface(
         color = MaterialTheme.colorScheme.background,
         modifier = Modifier.fillMaxSize()
     ) {
+        androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
         AssistantBackground(setting = setting)
         Scaffold(
             topBar = {
                 TopBar(
-                    settings = setting,
                     conversation = conversation,
                     bigScreen = bigScreen,
                     drawerState = drawerState,
@@ -289,16 +393,12 @@ private fun ChatPageContent(
                     },
                     onVoiceCall = {
                         val activeId = VoiceCallService.activeConversationId.value
-                        when {
-                            activeId == null -> navController.navigate(
+                        if (activeId == null || activeId == conversation.id.toString()) {
+                            navController.navigate(
                                 Screen.VoiceCall(conversation.id.toString())
                             )
-                            activeId == conversation.id.toString() -> navController.navigate(
-                                Screen.VoiceCall(conversation.id.toString())
-                            )
-                            else -> {
-                                toaster.show("当前有通话进行中，请先挂断", type = ToastType.Warning)
-                            }
+                        } else {
+                            toaster.show("当前有通话进行中，请先挂断", type = ToastType.Warning)
                         }
                     },
                 )
@@ -312,6 +412,21 @@ private fun ChatPageContent(
                     mcpManager = vm.mcpManager,
                     hazeState = hazeState,
                     autoStartVoice = autoStartVoice,
+                    onVoiceCall = { video ->
+                        // 「+」里的通话走 PaiVoice；别的窗口通话中时提示先挂断
+                        val activeId = VoiceCallService.activeConversationId.value
+                        if (activeId == null || activeId == conversation.id.toString()) {
+                            navController.navigate(
+                                Screen.VoiceCall(
+                                    conversation.id.toString(),
+                                    video = video,
+                                    usePaiVoice = true,
+                                )
+                            )
+                        } else {
+                            toaster.show("当前有通话进行中，请先挂断", type = ToastType.Warning)
+                        }
+                    },
                     onCancelClick = {
                         vm.stopGeneration()
                     },
@@ -475,12 +590,52 @@ private fun ChatPageContent(
                 },
             )
         }
-    }
+
+        // Fullscreen WebView overlay
+        ChatEmbeddedWebView(
+            url = embedWebViewUrl ?: "",
+            visible = embedWebViewVisible,
+            onDismiss = {
+                // Clear idle timer when leaving WebView
+                embeddedWebView?.handler?.post {
+                    embeddedWebView?.evaluateJavascript("try { window.ElianClearIdle(); } catch(e) {}", null)
+                }
+                // TODO: Clear WebView proxy when androidx.webkit dependency is added
+                embedWebViewUrl = null
+                embeddedWebView = null
+            },
+            onBridgeMessage = { message ->
+                // Filter out ai_action feedback to prevent infinite loop
+                val isAiAction = try { message.contains("\"type\":\"ai_action\"") } catch(_: Exception) { false }
+                if (isAiAction) return@ChatEmbeddedWebView
+                // 1s debounce then direct send
+                bridgeDebounceJob.value?.cancel()
+                bridgeDebounceJob.value = scope.launch {
+                    kotlinx.coroutines.delay(1000L)
+                    val hint = if (!bridgePromptSent.value) {
+                        bridgePromptSent.value = true
+                        "[WebEmbed] IMPORTANT: You are co-browsing a webpage with the user RIGHT NOW. You MUST use [WebAction] tags in EVERY reply. You should PROACTIVELY use js to interact with the page. Don't wait for the user to ask.\nFormat: [WebAction]{\"bubble\":{\"text\":\"msg\",\"type\":\"talk\"},\"js\":\"code\",\"description\":\"what you did\"}[/WebAction]\nbubble types: talk(pink) action(blue). js: any JS.\nChat text optional, [WebAction] REQUIRED."
+                    } else {
+                        "[WebEmbed] Use [WebAction] with bubble. Be proactive."
+                    }
+                    val bridgeText = "[WebBridge]\n$message\n\n$hint"
+                    vm.handleMessageSend(
+                        content = listOf(
+                            UIMessagePart.Text(text = bridgeText)
+                        ),
+                        answer = true,
+                    )
+                }
+            },
+            onWebViewReady = { wv -> embeddedWebView = wv },
+        )
+        } // Box
+    } // Surface
+    } // CompositionLocalProvider
 }
 
 @Composable
 private fun TopBar(
-    settings: Settings,
     conversation: Conversation,
     drawerState: DrawerState,
     bigScreen: Boolean,
@@ -494,6 +649,23 @@ private fun TopBar(
     val toaster = LocalToaster.current
     val titleState = useEditState<String> {
         onUpdateTitle(it)
+    }
+    // 标题下小字：心潮动态（不再显示助手名/模型名）。
+    // 聊天页可见时每 15 秒拉一次此刻状态刷新标签（原 60 秒太慢，
+    // 情绪变了她半天看不到）；桥信号/回传成功还会事件驱动立刻刷新。
+    // fetchContext 失败不改状态，断连提示靠桥的 disconnected 回调
+    val xinchaoState by XinchaoStatus.state.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    // 标签是全局的，不按窗口分：不以 conversation.id 为 key，
+    // 切窗口不会取消又重开轮询、叠出两次并发拉取
+    LaunchedEffect(lifecycleOwner) {
+        // 只在聊天页真正可见（STARTED）时轮询，退后台就停，不耗电不打服务端
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                withContext(Dispatchers.IO) { XinchaoInjector.fetchContext() }
+                delay(15_000)
+            }
+        }
     }
 
     TopAppBar(
@@ -522,26 +694,21 @@ private fun TopBar(
                 color = Color.Transparent,
             ) {
                 Column {
-                    val assistant = settings.getCurrentAssistant()
-                    val model = settings.getCurrentChatModel()
-                    val provider = model?.findProvider(providers = settings.providers, checkOverwrite = false)
                     Text(
                         text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
                         maxLines = 1,
                         style = MaterialTheme.typography.bodyMedium,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (model != null && provider != null) {
-                        Text(
-                            text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${model.displayName} (${provider.name})",
-                            overflow = TextOverflow.Ellipsis,
-                            maxLines = 1,
-                            color = LocalContentColor.current.copy(0.65f),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 8.sp,
-                            )
-                        )
-                    }
+                    Text(
+                        // XinchaoStatus.text 断连时已带 lastError，这里不再重复拼一遍
+                        text = (if (xinchaoState.connected) "● " else "○ ") +
+                            XinchaoStatus.text(xinchaoState),
+                        overflow = TextOverflow.Ellipsis,
+                        maxLines = 1,
+                        color = if (xinchaoState.connected) Color(0xFF2E9E5B) else Color(0xFFD9534F),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
                 }
             }
         },

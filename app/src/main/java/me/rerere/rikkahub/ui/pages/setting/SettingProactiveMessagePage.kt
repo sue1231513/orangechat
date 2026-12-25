@@ -59,9 +59,9 @@ fun SettingProactiveMessagePage(vm: SettingVM = koinInject()) {
             message = stringResource(R.string.risk_proactive_message_message),
             onConfirm = {
                 showProactiveRiskDialog = false
-                val newSetting = settings.proactiveMessageSetting.copy(enabled = true, aggressiveModeEnabled = false)
+                // 主动消息与激进模式独立开关：开主动不关激进
+                val newSetting = settings.proactiveMessageSetting.copy(enabled = true)
                 vm.updateSettings(settings.copy(proactiveMessageSetting = newSetting))
-                me.rerere.rikkahub.data.service.DeviceEventAiTriggerService.stop(context)
                 ProactiveMessageService.triggerNow(context, newSetting)
             },
             onDismiss = { showProactiveRiskDialog = false }
@@ -74,9 +74,9 @@ fun SettingProactiveMessagePage(vm: SettingVM = koinInject()) {
             message = stringResource(R.string.risk_proactive_message_message),
             onConfirm = {
                 showAggressiveRiskDialog = false
-                val newSetting = settings.proactiveMessageSetting.copy(aggressiveModeEnabled = true, enabled = false)
+                // 激进模式与主动消息独立开关：开激进不关主动、不取消定时
+                val newSetting = settings.proactiveMessageSetting.copy(aggressiveModeEnabled = true)
                 vm.updateSettings(settings.copy(proactiveMessageSetting = newSetting))
-                ProactiveMessageService.cancel(context)
                 try {
                     val intent = android.content.Intent(context, me.rerere.rikkahub.data.service.DeviceEventAiTriggerService::class.java)
                     context.startForegroundService(intent)
@@ -249,13 +249,13 @@ fun SettingProactiveMessagePage(vm: SettingVM = koinInject()) {
                     )
                 }
             }
-            // 激进模式开关（与主动消息互斥）
+            // 激进模式开关（与主动消息独立，互不误关）
             item {
                 CardGroup {
                     item(
                         headlineContent = { Text("激进模式") },
                         supportingContent = {
-                            Text("开启后，每次手机切换应用、开屏锁屏、回到桌面都会触发 AI 思考。AI 会根据用户的手机动向自主决定是否主动发消息或切屏。\n\n可以独立开启，不需要同时开启主动消息。\n\n这是一个常驻前台服务，会持续小幅耗电。需要开启使用情况访问权限。\n\nAI 大多数时候会选择 [PASS] 跳过，只在觉得有话要说时才会发消息。")
+                            Text("开启后，手机动向（切换应用、聊天打字、通知、开关屏）实时触发他思考，注入只带简化动向，细节他自己调工具查。打电话期间不推、不打断，改成你一分钟没回话时他查岗。与主动消息是两个独立开关。")
                         },
                         trailingContent = {
                             Switch(
@@ -264,9 +264,14 @@ fun SettingProactiveMessagePage(vm: SettingVM = koinInject()) {
                                     if (enabled) {
                                         showAggressiveRiskDialog = true
                                     } else {
-                                        val newSetting = settings.proactiveMessageSetting.copy(aggressiveModeEnabled = false)
-                                        vm.updateSettings(settings.copy(proactiveMessageSetting = newSetting))
-                                        me.rerere.rikkahub.data.service.DeviceEventAiTriggerService.stop(context)
+                                        val newSetting = settings.proactiveMessageSetting.copy(
+                                            aggressiveModeEnabled = false
+                                        )
+                                        vm.updateSettings(
+                                            settings.copy(proactiveMessageSetting = newSetting)
+                                        )
+                                        me.rerere.rikkahub.data.service
+                                            .DeviceEventAiTriggerService.stop(context)
                                     }
                                 }
                             )

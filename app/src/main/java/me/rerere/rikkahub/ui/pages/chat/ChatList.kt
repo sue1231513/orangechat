@@ -95,6 +95,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.isVoiceCallHidden
+import me.rerere.ai.ui.voiceCallSummary
+import me.rerere.rikkahub.voice.legacyVoiceCallSummaryBubbleSpec
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
@@ -103,6 +106,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.message.ChatMessage
+import me.rerere.rikkahub.ui.components.message.VoiceCallSummaryBubble
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkahub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkahub.ui.components.ui.RabbitLoadingIndicator
@@ -298,11 +302,14 @@ private fun ChatListNormal(
             }
         }
 
-        // Filter out [SKIP] messages and proactive message context markers
+        // Filter out [SKIP] messages and proactive message context markers.
+        // 通话原文（VoiceCall 标记）聊天框隐藏：仍在同一窗口上下文/记忆原文里，
+        // 只在通话界面和通话记录显示；挂断的通话条（时长）照常显示。
         val displayNodes = remember(conversation.messageNodes) {
             conversation.messageNodes.filter { node ->
                 val msg = node.currentMessage
                 val text = msg.toText().trim()
+                !msg.isVoiceCallHidden &&
                 !(msg.role == MessageRole.ASSISTANT && text == "[SKIP]") &&
                 !(msg.role == MessageRole.USER && text.contains("[主动消息上下文]"))
             }
@@ -322,7 +329,31 @@ private fun ChatListNormal(
                 items = displayNodes,
                 key = { index, item -> item.id },
             ) { index, node ->
-                Column {
+                if (node.currentMessage.voiceCallSummary != null ||
+                    (node.currentMessage.role == MessageRole.SYSTEM &&
+                        legacyVoiceCallSummaryBubbleSpec(node.currentMessage.toText()) != null)
+                ) {
+                    // 微信式通话条气泡：落在发起方一侧（他发起左侧图标在前，
+                    // 她发起右侧文字在前），颜色走系统气泡。
+                    // 批量选择时同样可勾选删除，不能绕过 ListSelectableItem
+                    ListSelectableItem(
+                        key = node.id,
+                        onSelectChange = {
+                            if (!selectedItems.contains(node.id)) {
+                                selectedItems.add(node.id)
+                            } else {
+                                selectedItems.remove(node.id)
+                            }
+                        },
+                        selectedKeys = selectedItems,
+                        enabled = selecting,
+                    ) {
+                        VoiceCallSummaryBubble(
+                            message = node.currentMessage,
+                            assistant = settings.getAssistantById(conversation.assistantId),
+                        )
+                    }
+                } else Column {
                     ListSelectableItem(
                         key = node.id,
                         onSelectChange = {
@@ -612,11 +643,13 @@ private fun ChatListPreview(
 
     // 过滤消息，同时保留原始 index 避免后续 O(n) indexOf 查找
     val filteredMessages = remember(conversation.messageNodes, searchQuery) {
+        // 通话原文同样不在预览/搜索里露（只在通话界面和通话记录看）
+        val visible = conversation.messageNodes.mapIndexed { index, node -> index to node }
+            .filter { (_, node) -> !node.currentMessage.isVoiceCallHidden }
         if (searchQuery.isBlank()) {
-            conversation.messageNodes.mapIndexed { index, node -> index to node }
+            visible
         } else {
-            conversation.messageNodes.mapIndexed { index, node -> index to node }
-                .filter { (_, node) -> node.currentMessage.toText().contains(searchQuery, ignoreCase = true) }
+            visible.filter { (_, node) -> node.currentMessage.toText().contains(searchQuery, ignoreCase = true) }
         }
     }
 

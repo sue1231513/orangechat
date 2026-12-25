@@ -1032,7 +1032,10 @@ private fun ElevenLabsTTSConfiguration(
     }
 
     var modelExpanded by remember { mutableStateOf(false) }
-    val models = listOf("eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5", "eleven_v3")
+    val models = listOf(
+        "eleven_v4_turbo", "eleven_v4", "eleven_v3", "eleven_v3_conversational",
+        "eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5",
+    )
 
     FormItem(
         label = { Text(stringResource(R.string.setting_tts_page_model)) },
@@ -1100,6 +1103,38 @@ private fun ElevenLabsTTSConfiguration(
             },
             modifier = Modifier.fillMaxWidth(),
             label = stringResource(R.string.setting_tts_page_similarity_boost)
+        )
+    }
+
+    FormItem(
+        label = { Text("语速") },
+        description = { Text("0.7–1.2，1.0 是原速。v4 没有语速参数，靠本地播放速度实现") }
+    ) {
+        OutlinedNumberInput(
+            value = setting.speed,
+            onValueChange = { newVal ->
+                if (newVal in 0.7f..1.2f) {
+                    onValueChange(setting.copy(speed = newVal))
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            label = "语速"
+        )
+    }
+
+    FormItem(
+        label = { Text("风格") },
+        description = { Text("风格夸张 0–1，0 是不夸张（v4 不支持此项）") }
+    ) {
+        OutlinedNumberInput(
+            value = setting.style,
+            onValueChange = { newVal ->
+                if (newVal in 0f..1f) {
+                    onValueChange(setting.copy(style = newVal))
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            label = "风格"
         )
     }
 }

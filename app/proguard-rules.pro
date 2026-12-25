@@ -45,3 +45,6 @@
 -keepattributes Signature, InnerClasses, EnclosingMethod
 -keep class com.fasterxml.jackson.** { *; }
 -keep class com.auth0.jwt.** { *; }
+
+# JSch SSH library: keep all crypto/cipher/hash classes so R8 doesn't strip them
+-keep class com.jcraft.jsch.** { *; }

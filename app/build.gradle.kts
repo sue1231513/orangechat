@@ -16,7 +16,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "me.rerere.orangechat"
+        applicationId = "com.elian.app"
         minSdk = 26
         targetSdk = 37
         versionCode = 159
@@ -78,7 +78,9 @@ android {
         // 避免 ~/.android/debug.keystore 因机器不同导致 adb install -r 覆盖安装失败（Failure [-99]）。
         // keystore 参数与 Android 默认 debug 签名一致：alias=androiddebugkey, password=android。
         getByName("debug") {
-            storeFile = file("debug.keystore")
+            // 仓库固定的 debug keystore（signing/debug.keystore），
+            // 保证不同机器 / 每次 CI 构建的签名都一致，覆盖安装不会 Failure [-99]。
+            storeFile = rootProject.file("signing/debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
@@ -297,6 +299,9 @@ dependencies {
     implementation(libs.barcode.scanning)
     implementation(libs.text.recognition)
     implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
 
     // Room
     implementation(libs.androidx.room.runtime)

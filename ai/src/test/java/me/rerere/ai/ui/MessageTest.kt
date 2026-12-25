@@ -713,6 +713,127 @@ class MessageTest {
         assertTrue(assistantParts[2] is UIMessagePart.Image)
     }
 
+    // ==================== Voice call summary context Tests ====================
+
+    @Test
+    fun `systemContextText should merge later call summary bar into system context`() {
+        val messages = listOf(
+            UIMessage.system("base prompt"),
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("hi"))),
+            UIMessage(
+                role = MessageRole.SYSTEM,
+                parts = listOf(UIMessagePart.Text("语音通话 03:24")),
+                annotations = listOf(
+                    UIMessageAnnotation.VoiceCallSummary(
+                        durationSeconds = 204,
+                        video = false,
+                        incoming = false,
+                        endedBy = "user",
+                    )
+                ),
+            ),
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("刚才电话里说的还记得吗"))),
+        )
+
+        val system = messages.systemContextText()
+
+        // 第一条 SYSTEM 和历史中间的通话时长条都要进系统上下文，不能只取第一条
+        assertTrue(system.contains("base prompt"))
+        assertTrue(system.contains("语音通话 03:24"))
+        assertTrue(system.contains("她挂断的"))
+        assertTrue(system.contains("对方挂断了你的来电"))
+        assertTrue(system.contains("不是她新说的话"))
+    }
+
+    @Test
+    fun `voiceCallSummaryContextText should recognize grey bar without annotation`() {
+        val grey = UIMessage(
+            role = MessageRole.SYSTEM,
+            parts = listOf(UIMessagePart.Text("语音通话 03:24")),
+        )
+        val text = grey.voiceCallSummaryContextText()
+        assertTrue(text!!.contains("语音通话 03:24"))
+        assertTrue(text.contains("对方挂断了你的来电"))
+        assertTrue(text.contains("已结束，请用文字回复，禁止再携带情绪标签"))
+        // 普通系统提示不误认
+        val normal = UIMessage.system("语音通话时要温柔一点")
+        assertEquals(null, normal.voiceCallSummaryContextText())
+    }
+
+    @Test
+    fun `voiceCallSummaryContextText should be null for normal messages`() {
+        val message = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("hi")))
+        assertEquals(null, message.voiceCallSummaryContextText())
+    }
+
+    @Test
+    fun `withVoiceCallContextMarker marks her and his call words only`() {
+        val annotation = listOf(UIMessageAnnotation.VoiceCall("call-1"))
+        val hers = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(UIMessagePart.Text("哥哥你听得见吗")),
+            annotations = annotation,
+        )
+        val his = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("[softly]听得见，宝宝")),
+            annotations = annotation,
+        )
+        val typed = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("打字的话")))
+
+        assertEquals(
+            "[通话中·她说的话] 哥哥你听得见吗",
+            hers.withVoiceCallContextMarker().toText(),
+        )
+        assertEquals(
+            "[通话中·你说的话] [softly]听得见，宝宝",
+            his.withVoiceCallContextMarker().toText(),
+        )
+        // 打字消息不加标识；原文不被改动；重复加不叠标识
+        assertEquals("打字的话", typed.withVoiceCallContextMarker().toText())
+        assertEquals("哥哥你听得见吗", hers.toText())
+        assertEquals(
+            "[通话中·她说的话] 哥哥你听得见吗",
+            hers.withVoiceCallContextMarker().withVoiceCallContextMarker().toText(),
+        )
+    }
+
+    @Test
+    fun `voice call greeting showInChat is visible but still marked in context`() {
+        val greeting = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("[softly]宝宝，接通了")),
+            annotations = listOf(
+                UIMessageAnnotation.VoiceCall("call-1", showInChat = true)
+            ),
+        )
+        // 聊天框显示（不隐藏），进上下文仍带通话标识
+        assertEquals(false, greeting.isVoiceCallHidden)
+        assertEquals(true, greeting.isVoiceCallMessage)
+        assertEquals(
+            "[通话中·你说的话] [softly]宝宝，接通了",
+            greeting.withVoiceCallContextMarker().toText(),
+        )
+    }
+
+    @Test
+    fun `ringing decision is chat visible with ringing marker not call marker`() {
+        val decision = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("宝宝等我一下，接你")),
+            annotations = listOf(
+                UIMessageAnnotation.VoiceCall(
+                    "call-1", showInChat = true, ringingDecision = true
+                )
+            ),
+        )
+        assertEquals(false, decision.isVoiceCallHidden)
+        assertEquals(
+            "[响铃时你在聊天框里说的话] 宝宝等我一下，接你",
+            decision.withVoiceCallContextMarker().toText(),
+        )
+    }
+
     // ==================== Helper Functions ====================
 
     private fun createTestMessages(count: Int): List<UIMessage> {

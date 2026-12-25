@@ -320,6 +320,15 @@ fun ChatDrawerContent(
                 onMoveToFolder = {
                     conversationToMoveFolder = it
                     showMoveToFolderSheet = true
+                },
+                onCallHistory = {
+                    // 左滑抽屉长按窗口标题 -> 只看这个窗口的通话记录
+                    navController.navigate(
+                        Screen.CallHistory(
+                            conversationId = it.id.toString(),
+                            conversationTitle = it.title,
+                        )
+                    )
                 }
             )
 

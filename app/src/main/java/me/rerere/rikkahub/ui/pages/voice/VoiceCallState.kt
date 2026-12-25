@@ -1,29 +1,30 @@
-﻿/*
- * 橘瓣 OrangeChat
- * 衍生自 RikkaHub (https://github.com/rikkahub/rikkahub)，原作者 RE
- * 本项目基于 GNU AGPL v3 开源，详见根目录 LICENSE 文件
- */
-
 package me.rerere.rikkahub.ui.pages.voice
 
-/**
- * 语音通话状态机
- *
- * 状态流转:
- * Idle -> Listening -> Processing -> Speaking -> Listening -> ...
- *                                    |-> Error -> Idle
- */
 enum class VoiceCallStatus {
     Idle,
+    Calling,    // 正在呼叫，等AI接听
     Listening,
     Processing,
     Speaking,
     Error
 }
 
+data class DialogueLine(
+    val speaker: String,
+    val text: String,
+    val isMonologue: Boolean = false,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
 /**
- * 语音通话 UI 状态
+ * 视频模式
  */
+enum class VideoMode {
+    Off,       // 摄像头关闭
+    Live,      // 实时：画面变化就描述
+    Companion  // 陪伴：只在离开/回来/太久没动静时说话
+}
+
 data class VoiceCallUiState(
     val status: VoiceCallStatus = VoiceCallStatus.Idle,
     val userTranscript: String = "",
@@ -31,8 +32,27 @@ data class VoiceCallUiState(
     val errorMessage: String? = null,
     val amplitudes: List<Float> = emptyList(),
     val isMuted: Boolean = false,
-    val autoSendEnabled: Boolean = true,
+    val isSpeakerOn: Boolean = true,
+    val callDurationSeconds: Int = 0,
+    // 响铃起始时刻：等待页计时按它算，退出重进不归零（不计入通话时长）
+    val ringingStartedAtMs: Long = 0L,
+    val dialogue: List<DialogueLine> = emptyList(),
+    val queuedMessages: Int = 0,
+    // 实时 ASR 返回的用户情绪，供 UI 与心潮集成使用
+    val emotion: String = "neutral",
+    // 视频相关
+    val videoMode: VideoMode = VideoMode.Off,
+    val isFrontCamera: Boolean = true,
+    val lastFrameDescription: String = "",
+    // 视觉模型链是否已配置（本地路径）；没配时只有预览，他看不到画面
+    val visionConfigured: Boolean = false,
 ) {
     val isActive: Boolean
         get() = status != VoiceCallStatus.Idle
+    val isConnected: Boolean
+        get() = status == VoiceCallStatus.Listening ||
+                status == VoiceCallStatus.Processing ||
+                status == VoiceCallStatus.Speaking
+    val isVideoOn: Boolean
+        get() = videoMode != VideoMode.Off
 }

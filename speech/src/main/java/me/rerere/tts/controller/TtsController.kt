@@ -1,4 +1,4 @@
-﻿/*
+/*
  * 橘瓣 OrangeChat
  * 衍生自 RikkaHub (https://github.com/rikkahub/rikkahub)，原作者 RE
  * 本项目基于 GNU AGPL v3 开源，详见根目录 LICENSE 文件
@@ -52,6 +52,9 @@ class TtsController(
     // Provider & 作业
     private var currentProvider: TTSProviderSetting? = null
     private var workerJob: Job? = null
+    // worker 正在合成的那句（已 poll 出队列）：播放列表先播完时
+    // queue 是空的，但这句还没入队，不能误报说完
+    @Volatile private var processingJob: Job? = null
     private var isPaused = false
 
     // 队列与缓存（基于稳定 ID）
@@ -61,8 +64,10 @@ class TtsController(
     private var lastPrefetchedIndex: Int = -1
 
     // 行为参数
-    private val chunkDelayMs = 120L
-    private val prefetchCount = 4
+    // 预取 2 句足够盖住合成延迟；4 句并行打 ElevenLabs 对话接口
+    // 会互相抢带宽/触发限流，越往后句子合成越慢，听感就是说几句开始卡。
+    // PaiVoice 源码是一整段一次合成、客户端无缝排播，没有并行预取。
+    private val prefetchCount = 2
 
     // 状态流（保留与旧版兼容的 StateFlow）
     private val _isAvailable = MutableStateFlow(false)
@@ -85,6 +90,18 @@ class TtsController(
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
 
     init {
+        // 单句播放出错已由 AudioPlayer 自动跳下一句，这里只上报错误
+        audio.onPlaybackError = { message ->
+            _error.update { message ?: "Audio playback error" }
+        }
+        // 播放列表真正播完立刻收尾（worker 60ms 轮询 isBusy 是兜底）；
+        // 队列里还有待合成句子时不算说完。
+        audio.onPlaylistDrained = {
+            if (queue.isEmpty() && processingJob?.isActive != true) {
+                _isSpeaking.update { false }
+                _playbackState.update { it.copy(status = PlaybackStatus.Ended) }
+            }
+        }
         // 同步底层播放器状态到统一状态，并补充分片信息
         scope.launch {
             audio.playbackState.collectLatest { audioState ->
@@ -103,6 +120,16 @@ class TtsController(
     fun setProvider(provider: TTSProviderSetting?) {
         currentProvider = provider
         _isAvailable.update { provider != null }
+        // ElevenLabs v3/v4 不支持 voice_settings.speed（填了静默忽略），
+        // 且带标签时旧模型会被自动改走 v4，合成侧语速靠不住。
+        // 统一用本地播放速度实现设置页语速（ExoPlayer 变速保音调），
+        // 合成请求里不再带 speed，避免双重加速。
+        val playbackSpeed = if (provider is TTSProviderSetting.ElevenLabs) {
+            provider.speed.coerceIn(0.7f, 1.2f)
+        } else {
+            1.0f
+        }
+        audio.setSpeed(playbackSpeed)
         if (provider == null) stop()
     }
 
@@ -136,6 +163,9 @@ class TtsController(
         }
         _totalChunks.update { queue.size }
         _error.update { null }
+        // 入队即算在说：等 worker poll 到才置 true，中间的空窗会被
+        // 通话侧误判成说完了（查岗/画面触发抢话、VAD 打断门槛失效）
+        _isSpeaking.update { true }
 
         _playbackState.update {
             it.copy(
@@ -178,7 +208,9 @@ class TtsController(
     fun resume() {
         isPaused = false
         audio.resume()
-        _playbackState.update { it.copy(status = PlaybackStatus.Playing) }
+        if (audio.isBusy()) {
+            _playbackState.update { it.copy(status = PlaybackStatus.Playing) }
+        }
     }
 
     /** 快进当前音频 */
@@ -232,16 +264,34 @@ class TtsController(
         }
 
         workerJob = scope.launch {
-            _isSpeaking.update { true }
             var processedCount = _currentChunk.value
             try {
+                // worker 常驻等队列，不因队列 momentarily 空就退出：
+                // 原写法 poll 到空就 break，而 speak() 追加时若 worker 正处在
+                // break 到 finally 之间（job 还算 active），新句子入队却没人
+                // 再启动 worker，整句永远不播（播不完全）；流式通话逐句追加
+                // 正好高频踩这个竞态。常驻后空闲只置 isSpeaking=false。
                 while (isActive) {
                     if (isPaused) {
                         delay(80)
                         continue
                     }
 
-                    val chunk = queue.poll() ?: break
+                    val chunk = queue.poll()
+                    if (chunk == null) {
+                        // 队列空不等于播完：无缝排播下句子可能还在
+                        // 播放列表里排队/播放，列表也空了才算说完，
+                        // 否则 isSpeaking 提前变 false，通话会误判他说完了。
+                        if (_isSpeaking.value && !audio.isBusy()) {
+                            _isSpeaking.update { false }
+                            _playbackState.update { it.copy(status = PlaybackStatus.Ended) }
+                        }
+                        delay(60)
+                        continue
+                    }
+                    _isSpeaking.update { true }
+                    processingJob = coroutineContext[Job]
+                    try {
 
                     // 更新状态（1-based）
                     _currentChunk.update { processedCount + 1 }
@@ -260,29 +310,55 @@ class TtsController(
                         awaitOrCreate(chunk, provider)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        Log.e(TAG, "Synthesis error", e)
-                        _error.update { e.message ?: "TTS synthesis error" }
-                        processedCount++
-                        continue
+                        // 合成失败先重试一次再放弃：原写法直接 continue 跳过
+                        // 这一句，网络抖一下就少播一句
+                        Log.e(TAG, "Synthesis error, retrying once", e)
+                        cache.remove(chunk.id)
+                        try {
+                            awaitOrCreate(chunk, provider)
+                        } catch (e2: Exception) {
+                            if (e2 is CancellationException) throw e2
+                            Log.e(TAG, "Synthesis error after retry", e2)
+                            _error.update { e2.message ?: "TTS synthesis error" }
+                            cache.remove(chunk.id)
+                            processedCount++
+                            continue
+                        }
                     }
 
-                    // 播放
+                    // 无缝排播：合成好的句子直接排进播放列表就返回，
+                    // 不等这一句播完——worker 马上合成/排下一句，
+                    // 上一句没播完下一句已经在后面排好并提前 prepare，
+                    // 句间没有缓冲间隙（仿 PaiVoice playhead 预排）。
+                    // 顺序仍严格按句序：worker 逐句 await 合成再 enqueue。
                     try {
-                        audio.play(response)
+                        audio.enqueue(response)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                         Log.e(TAG, "Playback error", e)
                         _error.update { e.message ?: "Audio playback error" }
                     }
 
-                    if (queue.isNotEmpty()) delay(chunkDelayMs)
+                    // 入队后立刻淘汰缓存：音频字节已被播放列表持有，
+                    // cache 再留一份只会攒内存引发 GC 卡顿。
+                    // allChunks 只是文本，保留供索引。
+                    cache.remove(chunk.id)
 
                     processedCount++
+                    } finally {
+                        if (processingJob === coroutineContext[Job]) {
+                            processingJob = null
+                        }
+                    }
                 }
             } finally {
-                _isSpeaking.update { false }
-                if (queue.isEmpty()) {
-                    _playbackState.update { it.copy(status = PlaybackStatus.Ended) }
+                // 旧 worker 被 reset/stop 取消后，新 worker 可能已接手并置 true，
+                // 旧 finally 不能把新一轮的 isSpeaking 误清（会误判他说完了）
+                if (workerJob === coroutineContext[Job]) {
+                    workerJob = null
+                    if (queue.isEmpty() && !audio.isBusy()) {
+                        _isSpeaking.update { false }
+                    }
                 }
             }
         }

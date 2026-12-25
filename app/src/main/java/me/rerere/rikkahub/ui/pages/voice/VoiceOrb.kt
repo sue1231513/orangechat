@@ -20,13 +20,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SweepGradient
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlin.math.abs
-import kotlin.math.sin
 
 /**
  * 流动光球 (ChatGPT 独立语音模式风格)
@@ -53,6 +50,7 @@ fun VoiceOrb(
         VoiceCallStatus.Processing -> 4000
         VoiceCallStatus.Speaking -> 6000
         VoiceCallStatus.Listening -> 8000
+        VoiceCallStatus.Calling -> 5000
         else -> 12000
     }
     val rotation by infiniteTransition.animateFloat(
@@ -103,6 +101,7 @@ fun VoiceOrb(
         VoiceCallStatus.Listening -> (currentAmplitude * 0.8f + 0.15f).coerceIn(0.15f, 0.8f)
         VoiceCallStatus.Speaking -> 0.5f + (currentAmplitude * 0.3f)
         VoiceCallStatus.Processing -> 0.25f
+        VoiceCallStatus.Calling -> 0.2f
         VoiceCallStatus.Error -> 0.1f
         VoiceCallStatus.Idle -> 0.08f
     }
@@ -115,7 +114,7 @@ fun VoiceOrb(
         modifier = modifier.size(size)
     ) {
         val canvasSize = this.size.minDimension
-        val center = Offset(canvasSize / 2, canvasSize / 2)
+        val center = Offset(this.size.width / 2, this.size.height / 2)
         val baseRadius = canvasSize / 2 * 0.65f
 
         // 外层光晕 (多层半透明圆, 制造发光感, 替代原来的整体 blur)

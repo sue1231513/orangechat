@@ -13,6 +13,7 @@
   <uses-permission android:name="android.permission.CAMERA" />
   <uses-permission android:name="android.permission.RECORD_AUDIO" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -367,7 +368,17 @@
     <service
       android:name=".service.VoiceCallService"
       android:exported="false"
-      android:foregroundServiceType="microphone" />
+      android:foregroundServiceType="microphone|camera" />
+
+    <!-- Call Floating Bubble (通话悬浮球：可移动、显示通话时长、点击回通话界面) -->
+    <service
+      android:name=".service.CallFloatingBubbleService"
+      android:exported="false"
+      android:foregroundServiceType="specialUse">
+      <property
+        android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="voice call floating bubble" />
+    </service>
 
     <!-- KeepAlive Restart Receiver（提升国产 ROM 存活率） -->
     <receiver
@@ -409,6 +420,15 @@
         android:value="androidx.startup"
         tools:node="remove" />
     </provider>
+      <service
+      android:name=".xinchao.XinchaoService"
+      android:exported="false"
+      android:foregroundServiceType="specialUse">
+      <property
+        android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="xinchao_realtime_bridge" />
+    </service>
+
   </application>
 
 </manifest>

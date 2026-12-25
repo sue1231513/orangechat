@@ -83,6 +83,43 @@ class RikkaNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         super.onNotificationPosted(sbn)
         addNotification(sbn)
+        // 落盘记录并通知激进模式实时触发（通话中监听者丢弃，改查岗调工具查）
+        try {
+            val extras = sbn.notification.extras
+            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+            // MessagingStyle/大文本通知 EXTRA_TEXT 常为空，退到大文本/消息数组
+            val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+                ?.takeIf { it.isNotBlank() }
+                ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+                    ?.takeIf { it.isNotBlank() }
+                ?: runCatching {
+                    @Suppress("DEPRECATION")
+                    (extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+                        ?.lastOrNull() as? android.os.Bundle)
+                        ?.getCharSequence("text")?.toString()
+                }.getOrNull()
+                ?: ""
+            val appLabel = try {
+                packageManager.getApplicationLabel(
+                    packageManager.getApplicationInfo(sbn.packageName, 0)
+                ).toString()
+            } catch (_: Exception) { sbn.packageName }
+            // 只记聊天类通知，过滤系统杂通知与加速器/VPN 实时变化
+            val cat = sbn.notification.category
+            val chatPkgs = setOf("com.tencent.mm", "com.tencent.mobileqq", "com.tencent.tim",
+                "org.telegram.messenger", "com.whatsapp", "com.discord", "com.ss.android.ugc.aweme")
+            val isChat = cat == Notification.CATEGORY_MESSAGE || sbn.packageName in chatPkgs ||
+                extras.containsKey(Notification.EXTRA_MESSAGES)
+            val isOngoing = sbn.notification.flags and Notification.FLAG_ONGOING_EVENT != 0
+            // 分组汇总通知（"3条新消息"）与子通知重复，不记
+            val isGroupSummary = sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0
+            if (text.isNotBlank() && sbn.packageName != packageName && isChat && !isOngoing && !isGroupSummary) {
+                me.rerere.rikkahub.realtime.RealtimeInjection.record(
+                    me.rerere.rikkahub.realtime.RealtimeInjection.Category.NOTIFICATION,
+                    appLabel, title, text
+                )
+            }
+        } catch (_: Exception) {}
     }
     
     override fun onNotificationRemoved(sbn: StatusBarNotification) {

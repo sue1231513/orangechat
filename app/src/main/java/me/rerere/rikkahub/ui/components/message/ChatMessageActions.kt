@@ -138,7 +138,9 @@ fun ColumnScope.ChatMessageActionButtons(
                         indication = LocalIndication.current,
                         onClick = {
                             if (!isSpeaking) {
-                                val text = message.toText()
+                                // 聊天朗读不念通话标识/情绪标签
+                                val text = me.rerere.rikkahub.voice
+                                    .stripEmotionTags(message.toText())
                                 val textToSpeak = if (displaySettings.ttsOnlyReadQuoted) {
                                     text.extractQuotedContentAsText() ?: text
                                 } else {
